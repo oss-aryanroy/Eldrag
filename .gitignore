@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+.bench-tmp/
+**/.eldrag/
+**/build/
+**/.gradle/
+.DS_Store
+benchmarks/results.json
