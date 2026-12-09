@@ -37,8 +37,13 @@ pub fn resolve(a: Allocator, ctx: Context, cfg: model.SigningConfig) !Outcome {
     return .{ .ok = .{ .keystore = keystore, .key_alias = alias, .store_password = store_password, .key_password = key_password } };
 }
 
-fn value(a: Allocator, ctx: Context, ref_opt: ?model.ValueRef) !?[]const u8 {
+pub fn value(a: Allocator, ctx: Context, ref_opt: ?model.ValueRef) anyerror!?[]const u8 {
     const ref = ref_opt orelse return null;
+    if (try read(a, ctx, ref)) |found| return found;
+    return value(a, ctx, if (ref.fallback) |f| f.* else null);
+}
+
+fn read(a: Allocator, ctx: Context, ref: model.ValueRef) !?[]const u8 {
     switch (ref.from) {
         .literal => return ref.key,
         .env => return if (ctx.env) |env| env.get(ref.key) else null,

@@ -8,7 +8,7 @@ It keeps Zig in charge of lifecycle, configuration parsing, DAG scheduling, Mave
 
 ## Key Features
 
-- **Single Native Binary**: Compiles to a `3.1 MiB` standalone executable (`zig-out/bin/eldrag`), with **0 MiB idle memory**.
+- **Single Native Binary**: One standalone executable (`zig-out/bin/eldrag`), with **0 MiB idle memory**.
 - **Declarative Gradle Compatibility**: Parses multi-module `settings.gradle(.kts)`, `build.gradle(.kts)` (`plugins`, `subprojects`, `allprojects`, `repositories`, `dependencies`, `java`, `kotlin`, `application`, `tasks.test`), and native `eldrag.json`.
 - **Bounded, Deduplicated CAS**: SHA-256 content-addressable store with zero-copy hardlinked `.jar` views, active-build blob pinning, configurable LRU eviction (`--cache-max-bytes`), dangling action pruning, and integrity repair (`eldrag cache verify --repair`).
 - **Native Maven Dependency Resolver**: XML POM parsing, parent inheritance, `${...}` property interpolation, BOM imports, exclusions, `highest` / `nearest` conflict resolution, reachability pruning, `.sha256` sidecar verification, and lockfile caching.
@@ -21,14 +21,46 @@ It keeps Zig in charge of lifecycle, configuration parsing, DAG scheduling, Mave
 eldrag assembleDebug
 eldrag assembleRelease --abi arm64-v8a -o app.apk
 eldrag bundleRelease                      # .aab for Play
+eldrag installPaidDebug                   # build and install one variant on a device
+eldrag testDebugUnitTest
+eldrag connectedDebugAndroidTest          # instrumented tests on a device or emulator
+eldrag lintDebug
 ```
 
 Needs a JDK and the Android SDK (plus NDK and CMake for native code). For React Native, point `-p` at the repository root, not `android/`.
 
-- Native pipeline: `aapt2`, manifest merging, Kotlin and Compose, KSP, D8/R8, NDK/CMake, React Native.
+- Native pipeline: `aapt2`, manifest merging, Kotlin (Compose, serialization, parcelize), KSP, `kapt`, `annotationProcessor`, Hilt, AIDL, view and data binding, D8/R8, baseline profiles, NDK/CMake, React Native.
+- Product flavors and custom build types work in app and library modules. As in Gradle, `assembleDebug` builds every flavor's debug variant; unlike Gradle, a bare `build`, `assemble` or `test` means debug only.
 - Signing follows the build type's `signingConfigs`. `--keystore` overrides it. A release fails if its configured key cannot be read; a release with no `signingConfig` is signed with a debug key and says so.
+- R8 runs in full mode, as in AGP 8. `android.enableR8.fullMode=false` turns it off.
 - A computed `buildConfigField` is left out with a warning; supply it with `--build-config-env String:NAME=ENV_VAR`.
-- Not supported: product flavors, custom build types, tests, lint, install tasks, view/data binding, AIDL, `kapt`.
+- Unit tests support `testOptions`, Robolectric and `--tests`. Instrumented tests need an unminified variant. Lint covers the app module and needs the SDK's `cmdline-tools`.
+- Not supported: data binding in library modules and `project(...)` processors (the build stops). Ignored settings are printed as warnings.
+
+## Progress output
+
+In a terminal, each task prints as it finishes and a live line below shows what is running now: the step, its time and the total, plus files being downloaded or the native compile count (`[57/113]`). Piped or in CI it prints plain lines. `--console=plain|rich` overrides that, `NO_COLOR` turns colour off, and `-q` leaves only warnings and errors.
+
+## Caching
+
+By default an Android build keeps nothing between runs. `--persistent-cache` keeps task results (JVM builds always do). Editing a method body does not recompile dependent modules.
+
+To share results between machines, point at any server that stores what you `PUT` and returns it on `GET`:
+
+```bash
+eldrag assembleDebug --remote-cache https://cache.example.com --remote-cache-push
+```
+
+The `buildCache { remote(HttpBuildCache) { ... } }` block in the settings script is read too. Without credentials there, set `ELDRAG_REMOTE_CACHE_USERNAME` and `ELDRAG_REMOTE_CACHE_PASSWORD`. Only let trusted machines push: whoever can write to the cache decides what other builds produce. Entries are Eldrag's own, not shared with Gradle.
+
+## Publishing
+
+```bash
+eldrag publishToMavenLocal
+eldrag publish
+```
+
+JVM libraries with the `maven-publish` plugin. Android libraries and GPG signing need `--use-gradle-bridge`.
 
 ## JVM Benchmark Snapshot (4-Module, 53-File Java + Kotlin Workspace)
 
@@ -53,6 +85,9 @@ zig build test
 
 # Build ReleaseFast native binary -> zig-out/bin/eldrag
 zig build -Doptimize=ReleaseFast
+
+# Compare Eldrag's output with Gradle's on the examples (needs gradle and the Android SDK)
+python3 conformance/run.py
 ```
 
 ## CLI Quick Reference

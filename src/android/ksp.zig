@@ -291,8 +291,6 @@ pub fn runKspJob(
             at_arg,
         },
         .cwd = .{ .path = job.project_base_dir },
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(run_res.stdout);
@@ -466,8 +464,6 @@ fn runKsp2Job(
     const run_res = try std.process.run(gpa, io, .{
         .argv = argv.items,
         .cwd = .{ .path = job.project_base_dir },
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(run_res.stdout);

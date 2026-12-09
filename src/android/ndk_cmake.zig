@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const progress = @import("../progress.zig");
 const fs_util = @import("../fs_util.zig");
 const metrics = @import("../metrics.zig");
 const java_tc = @import("../toolchain/java.zig");
@@ -415,11 +416,10 @@ fn executeCmakeJob(
         try cfg_argv.append(gpa, ea);
     }
 
+    progress.detail("configuring {s} {s}", .{ spec.name, job.abi });
     if (build_metrics) |m| m.recordProcessSpawn();
     const cfg_res = try std.process.run(gpa, io, .{
         .argv = cfg_argv.items,
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(cfg_res.stdout);
@@ -438,11 +438,9 @@ fn executeCmakeJob(
     const j_str = try std.fmt.allocPrint(gpa, "{d}", .{ninja_jobs});
     defer gpa.free(j_str);
     if (build_metrics) |m| m.recordProcessSpawn();
-    const build_res = try std.process.run(gpa, io, .{
-        .argv = &.{ ninja_path, "-C", cxx_build_dir, "-j", j_str },
-        .stdout_limit = .limited(8 * 1024 * 1024),
-        .stderr_limit = .limited(8 * 1024 * 1024),
-    });
+    const label = try std.fmt.allocPrint(gpa, "{s} {s}", .{ spec.name, job.abi });
+    defer gpa.free(label);
+    const build_res = try progress.runCounting(gpa, io, &.{ ninja_path, "-C", cxx_build_dir, "-j", j_str }, label);
     defer {
         gpa.free(build_res.stdout);
         gpa.free(build_res.stderr);
@@ -639,8 +637,6 @@ pub fn stripSharedLibOrCopy(
     if (build_metrics) |m| m.recordProcessSpawn();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ strip_bin, "--strip-unneeded", "-o", dst_path, src_path },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(256 * 1024),
     });
     defer {
         gpa.free(res.stdout);
@@ -665,8 +661,6 @@ fn stripInPlaceOrKeep(
     if (build_metrics) |m| m.recordProcessSpawn();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ strip_bin, "--strip-unneeded", "-o", tmp_path, src_path },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(256 * 1024),
     });
     defer {
         gpa.free(res.stdout);

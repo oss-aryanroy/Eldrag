@@ -119,8 +119,6 @@ pub fn compileAndLinkResources(
                     if (ctx.build_metrics) |m| m.recordProcessSpawn();
                     const res = std.process.run(ctx.gpa, ctx.io, .{
                         .argv = argv.items,
-                        .stdout_limit = .limited(2 * 1024 * 1024),
-                        .stderr_limit = .limited(2 * 1024 * 1024),
                     }) catch |err| {
                         ctx.comp_logs[idx] = std.fmt.allocPrint(ctx.gpa, "aapt2 compile spawn failed: {s}", .{@errorName(err)}) catch &.{};
                         continue;
@@ -264,8 +262,6 @@ pub fn compileAndLinkResources(
     if (build_metrics) |m| m.recordProcessSpawn();
     const link_res = try std.process.run(gpa, io, .{
         .argv = link_argv.items,
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(link_res.stdout);
@@ -478,8 +474,6 @@ pub fn convertProtoResourcesToBinary(
             output_binary_ap,
             input_proto_ap,
         },
-        .stdout_limit = .limited(2 * 1024 * 1024),
-        .stderr_limit = .limited(2 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);

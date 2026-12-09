@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("fs_util.zig");
@@ -42,7 +43,9 @@ pub const ScratchSpace = struct {
         var rand_bytes: [8]u8 = undefined;
         io.random(&rand_bytes);
         const hex = std.fmt.bytesToHex(rand_bytes, .lower);
-        const dir_name = try std.fmt.allocPrint(gpa, "eldrag-run-{s}", .{hex});
+        sweep(gpa, io, base);
+        // The process id says whether the folder's owner is still running.
+        const dir_name = try std.fmt.allocPrint(gpa, run_prefix ++ "{d}-{s}", .{ processId(), hex });
         defer gpa.free(dir_name);
 
         const joined = try fs_util.path.join(gpa, &.{ base, dir_name });
@@ -91,6 +94,34 @@ pub const ScratchSpace = struct {
         self.root_dir = &.{};
     }
 };
+
+const run_prefix = "eldrag-run-";
+
+fn processId() i64 {
+    return if (builtin.os.tag == .windows) 0 else std.posix.system.getpid();
+}
+
+/// A build that was interrupted or killed cannot delete its own folder, so the next one does.
+fn sweep(gpa: Allocator, io: Io, base: []const u8) void {
+    if (builtin.os.tag == .windows) return;
+    var dir = fs_util.openDir(io, base, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, run_prefix)) continue;
+        const rest = entry.name[run_prefix.len..];
+        const dash = std.mem.indexOfScalar(u8, rest, '-') orelse continue;
+        const pid = std.fmt.parseInt(std.posix.pid_t, rest[0..dash], 10) catch continue;
+        if (pid <= 0) continue;
+        // Signal 0 only asks whether the process exists.
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| {
+            if (err != error.ProcessNotFound) continue;
+            const path = fs_util.path.join(gpa, &.{ base, entry.name }) catch continue;
+            defer gpa.free(path);
+            fs_util.deleteTreeIfExists(io, path) catch {};
+        };
+    }
+}
 
 pub fn measureTreeBytes(gpa: Allocator, io: Io, dir_path: []const u8) u64 {
     var total: u64 = 0;
@@ -151,4 +182,30 @@ test "ScratchSpace tracks peak bytes, discards stages, and cleans up 100% of fil
     defer gpa.free(root_copy);
 
     try testing.expect(!fs_util.dirExists(io, root_copy));
+}
+
+test "the next run removes the folder of a dead run, not of a live one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("TMPDIR", base);
+
+    // Beyond any real process id.
+    try tmp.dir.createDirPath(io, "eldrag-run-999999999-dead");
+    try tmp.dir.createDirPath(io, "eldrag-run-unrelated");
+    var live = try ScratchSpace.init(gpa, io, &env);
+    defer live.cleanup();
+    var second = try ScratchSpace.init(gpa, io, &env);
+    defer second.cleanup();
+
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "eldrag-run-999999999-dead", .{}));
+    try tmp.dir.access(io, "eldrag-run-unrelated", .{});
+    try testing.expect(fs_util.dirExists(io, live.root_dir));
 }

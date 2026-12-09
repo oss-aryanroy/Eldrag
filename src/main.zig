@@ -49,15 +49,19 @@ const CliConfig = struct {
     no_cache: bool = false,
     rerun_tasks: bool = false,
     offline: bool = false,
+    remote_cache_url: ?[]const u8 = null,
+    remote_cache_push: bool = false,
     keep_going: bool = false,
     conflict_strategy: resolver_mod.ConflictStrategy = .highest,
     kotlinc_path: ?[]const u8 = null,
     show_metrics: bool = false,
+    console: eldrag.progress.Console = .auto,
     metrics_json_path: ?[]const u8 = null,
     verbose: bool = false,
     quiet: bool = false,
     native_only: bool = false,
     storage_mode: eldrag.ephemeral.StorageMode = .ephemeral,
+    storage_mode_given: bool = false,
     abis_csv: ?[]const u8 = null,
     output_path: ?[]const u8 = null,
     release_build: bool = false,
@@ -81,12 +85,14 @@ const CliConfig = struct {
     repair: bool = false,
     gc_max_bytes: ?u64 = null,
     positional: std.ArrayList([]const u8) = .empty,
+    test_filters: std.ArrayList([]const u8) = .empty,
     run_args: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *CliConfig, gpa: Allocator) void {
         self.proguard_files.deinit(gpa);
         self.build_config_env_specs.deinit(gpa);
         self.positional.deinit(gpa);
+        self.test_filters.deinit(gpa);
         self.run_args.deinit(gpa);
     }
 };
@@ -155,8 +161,28 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
             cfg.rerun_tasks = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--remote-cache")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cfg.remote_cache_url = std.mem.trimEnd(u8, args[i], "/");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--remote-cache-push")) {
+            cfg.remote_cache_push = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--offline")) {
             cfg.offline = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--tests")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            try cfg.test_filters.append(gpa, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--tests=")) {
+            try cfg.test_filters.append(gpa, arg["--tests=".len..]);
             continue;
         }
         if (std.mem.eql(u8, arg, "--continue")) {
@@ -173,6 +199,14 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cfg.kotlinc_path = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--console")) {
+            const mode = if (std.mem.startsWith(u8, arg, "--console=")) arg["--console=".len..] else if (std.mem.eql(u8, arg, "--console") and i + 1 < args.len) blk: {
+                i += 1;
+                break :blk args[i];
+            } else return error.MissingFlagValue;
+            cfg.console = std.meta.stringToEnum(eldrag.progress.Console, mode) orelse return error.InvalidArgument;
             continue;
         }
         if (std.mem.eql(u8, arg, "--metrics")) {
@@ -199,14 +233,17 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
         }
         if (std.mem.eql(u8, arg, "--ephemeral")) {
             cfg.storage_mode = .ephemeral;
+            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--keep-deps")) {
             cfg.storage_mode = .keep_deps;
+            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--persistent-cache")) {
             cfg.storage_mode = .persistent_cas;
+            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--abi")) {
@@ -365,10 +402,17 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
     return cfg;
 }
 
+pub const std_options: std.Options = .{ .logFn = logAboveProgress };
+
+fn logAboveProgress(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    eldrag.progress.interrupt();
+    std.log.defaultLog(level, scope, format, args);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     return runCli(init) catch |err| {
         var err_buf: [2048]u8 = undefined;
-        var err_fw: Io.File.Writer = .init(.stderr(), init.io, &err_buf);
+        var err_fw: Io.File.Writer = .initStreaming(.stderr(), init.io, &err_buf);
         const stderr = &err_fw.interface;
         stderr.print("eldrag: error: {s}\n", .{@errorName(err)}) catch {};
         stderr.flush() catch {};
@@ -384,11 +428,12 @@ fn runCli(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(arena);
 
     var out_buf: [8192]u8 = undefined;
-    var out_fw: Io.File.Writer = .init(.stdout(), io, &out_buf);
+    // Streaming, so `> build.log 2>&1` does not let one stream overwrite the other.
+    var out_fw: Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
     const stdout = &out_fw.interface;
 
     var err_buf: [4096]u8 = undefined;
-    var err_fw: Io.File.Writer = .init(.stderr(), io, &err_buf);
+    var err_fw: Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
     const stderr = &err_fw.interface;
 
     var cfg = parseCliArgs(gpa, args) catch |err| {
@@ -439,6 +484,15 @@ fn runCli(init: std.process.Init) !u8 {
     };
     defer ws.deinit();
 
+    var auth_arena = std.heap.ArenaAllocator.init(gpa);
+    defer auth_arena.deinit();
+    defer eldrag.deps.resolver.repo_auth = &.{};
+    eldrag.deps.resolver.repo_auth = try repositoryAuth(auth_arena.allocator(), io, init.environ_map, &ws, stderr);
+    const remote_cache = try remoteCache(auth_arena.allocator(), io, init.environ_map, &ws, &cfg);
+    // Asking for a remote cache asks for caching.
+    if (remote_cache != null and !cfg.storage_mode_given) cfg.storage_mode = .persistent_cas;
+    try stderr.flush();
+
     var compat_report = try gradle_bridge.analyzeWorkspaceCompatibility(gpa, &ws);
     defer compat_report.deinit();
 
@@ -464,18 +518,31 @@ fn runCli(init: std.process.Init) !u8 {
 
     const is_native_android = (cfg.command == .build) and !cfg.use_gradle_bridge and gradle_bridge.canBuildNativelyAndroid(&ws);
     if (is_native_android) {
-        if (unsupportedAndroidTask(cfg.positional.items)) |task| {
-            try stderr.print("eldrag: cannot run '{s}'. For Android apps Eldrag runs build, assemble[Debug|Release] and bundle[Debug|Release]; for anything else use --use-gradle-bridge.\n", .{task});
+        var plan_arena = std.heap.ArenaAllocator.init(gpa);
+        defer plan_arena.deinit();
+        const app_android = for (ws.projects.items) |*p| {
+            if (p.hasPlugin(.android_app)) break p.android;
+        } else model.AndroidConfig{};
+        const builds = switch (try planAndroidBuilds(plan_arena.allocator(), app_android, cfg.positional.items, cfg.release_build)) {
+            .builds => |list| list,
+            .unsupported => |task| {
+                try stderr.print("eldrag: cannot run '{s}'. For Android apps Eldrag runs build, assemble<Variant>, bundle<Variant>, install<Variant>, lint<Variant>, test<Variant>UnitTest and connected<Variant>AndroidTest; for anything else use --use-gradle-bridge.\n", .{task});
+                try stderr.flush();
+                return 1;
+            },
+        };
+        if (builds.len > 1 and cfg.output_path != null) {
+            try stderr.writeAll("eldrag: -o takes one output, but these tasks build several variants; name one, such as assembleFreeRelease\n");
             try stderr.flush();
             return 1;
         }
-        const refused = try reportIgnoredSettings(&ws, cfg.quiet, cfg.build_config_env_specs.items, stderr);
+        try reportIgnoredSettings(&ws, cfg.quiet, cfg.build_config_env_specs.items, stderr);
         try stderr.flush();
-        if (refused) return 1;
 
         var cas_opt: ?cas_mod.CacheStore = if (cfg.storage_mode != .ephemeral) blk: {
             var c = try cas_mod.CacheStore.init(gpa, io, cache_dir, cfg.cache_max_bytes);
             c.setMetrics(&build_metrics);
+            c.remote = remote_cache;
             break :blk c;
         } else null;
         defer if (cas_opt) |*c| c.deinit();
@@ -542,77 +609,79 @@ fn runCli(init: std.process.Init) !u8 {
             try extra_bc_fields.append(gpa, parsed.field);
         }
 
-        const build_type = if (cfg.release_build) "release" else detectRequestedAndroidBuildType(cfg.positional.items);
-        var ares = try eldrag.android.pipeline.buildAndroidWorkspace(
-            gpa,
-            io,
-            &ws,
-            cas_ptr,
-            init.environ_map,
-            &toolchains,
-            &build_metrics,
-            stdout,
-            .{
-                .storage_mode = cfg.storage_mode,
-                .build_type = build_type,
-                .abis = if (abi_list.items.len > 0) abi_list.items else null,
-                .output_apk_override = cfg.output_path,
-                .bundle = requestsAndroidBundle(cfg.positional.items),
-                .kotlinc_override = cfg.kotlinc_path,
-                .local_m2_dir = local_m2,
-                .max_jobs = cfg.jobs,
-                .offline = cfg.offline,
-                .quiet = cfg.quiet,
-                .verbose = cfg.verbose,
-                .extra_app_build_config = extra_bc_fields.items,
-                .minify_enabled = cfg.minify_enabled,
-                .shrink_resources = cfg.shrink_resources,
-                .obfuscate = !cfg.no_obfuscate,
-                .strip_native_libs = cfg.strip_native_libs,
-                .compress_dex = cfg.compress_dex,
-                .extra_proguard_files = cfg.proguard_files.items,
-                .mapping_out_path = cfg.mapping_out_path,
-                .keystore_path = cfg.keystore_path,
-                .key_alias = cfg.key_alias,
-                .ks_pass_spec = ks_pass_spec_buf,
-                .key_pass_spec = key_pass_spec_buf,
-                .native_symbols_out_dir = cfg.native_symbols_out_dir,
-            },
-        );
-        defer ares.deinit();
+        try stdout.flush();
+        eldrag.progress.init(io, init.environ_map, cfg.console, cfg.quiet, cfg.verbose);
+        defer eldrag.progress.deinit();
+        for (builds) |b| {
+            if (builds.len > 1 and !cfg.quiet) eldrag.progress.note("\n[eldrag] Variant {s}", .{try b.ref.name(plan_arena.allocator())});
+            var ares = try eldrag.android.pipeline.buildAndroidWorkspace(
+                gpa,
+                io,
+                &ws,
+                cas_ptr,
+                init.environ_map,
+                &toolchains,
+                &build_metrics,
+                stdout,
+                .{
+                    .storage_mode = cfg.storage_mode,
+                    .build_type = b.ref.build_type,
+                    .flavors = b.ref.flavors,
+                    .abis = if (abi_list.items.len > 0) abi_list.items else null,
+                    .output_apk_override = cfg.output_path,
+                    .bundle = b.bundle,
+                    .install = b.install,
+                    .unit_test = b.unit_test,
+                    .test_filters = cfg.test_filters.items,
+                    .device_test = b.device_test,
+                    .lint = b.lint,
+                    .kotlinc_override = cfg.kotlinc_path,
+                    .local_m2_dir = local_m2,
+                    .max_jobs = cfg.jobs,
+                    .offline = cfg.offline,
+                    .quiet = cfg.quiet,
+                    .verbose = cfg.verbose,
+                    .extra_app_build_config = extra_bc_fields.items,
+                    .minify_enabled = cfg.minify_enabled,
+                    .shrink_resources = cfg.shrink_resources,
+                    .obfuscate = !cfg.no_obfuscate,
+                    .strip_native_libs = cfg.strip_native_libs,
+                    .compress_dex = cfg.compress_dex,
+                    .extra_proguard_files = cfg.proguard_files.items,
+                    .mapping_out_path = cfg.mapping_out_path,
+                    .keystore_path = cfg.keystore_path,
+                    .key_alias = cfg.key_alias,
+                    .ks_pass_spec = ks_pass_spec_buf,
+                    .key_pass_spec = key_pass_spec_buf,
+                    .native_symbols_out_dir = cfg.native_symbols_out_dir,
+                },
+            );
+            defer ares.deinit();
+
+            if (!ares.success) {
+                build_metrics.finish();
+                eldrag.progress.stop();
+                try stderr.print("\n{s}FAILURE:{s} {s}\n", .{ paint(.red), unpaint(), ares.error_msg orelse "native Android build failed" });
+                try printBuildFailed(stderr, build_metrics.wallDurationMs());
+                try stdout.flush();
+                try stderr.flush();
+                return 1;
+            }
+            if (!cfg.quiet and ares.apk_path.len > 0) {
+                eldrag.progress.note("  Output: {s} ({d:.2} MiB, sha256:{s}..)", .{
+                    ares.apk_path,
+                    @as(f64, @floatFromInt(ares.apk_size)) / (1024.0 * 1024.0),
+                    ares.apk_sha256[0..12],
+                });
+            }
+        }
+        eldrag.progress.stop();
 
         build_metrics.storage_mode = cfg.storage_mode.label();
         build_metrics.persistent_disk_bytes = if (cas_ptr) |cp| cp.stats().total_bytes else 0;
         build_metrics.finish();
-
         if (!cfg.quiet) {
-            for (build_metrics.tasks.items) |tm| {
-                try stdout.print("> Task {s} {s} ({d} ms)\n", .{
-                    tm.task_name,
-                    tm.status.label(),
-                    tm.duration_ms,
-                });
-            }
-        }
-
-        if (!ares.success) {
-            try stderr.print("\nFAILURE: {s}\n", .{ares.error_msg orelse "native Android build failed"});
-            try stderr.print("BUILD FAILED in {d} ms\n", .{build_metrics.wallDurationMs()});
-            try stdout.flush();
-            try stderr.flush();
-            return 1;
-        }
-
-        if (!cfg.quiet) {
-            try stdout.print("  Output: {s} ({d:.2} MiB, sha256:{s}..)\n", .{
-                ares.apk_path,
-                @as(f64, @floatFromInt(ares.apk_size)) / (1024.0 * 1024.0),
-                ares.apk_sha256[0..12],
-            });
-            try stdout.print("\nBUILD SUCCESSFUL in {d} ms (native Android, {s})\n", .{
-                build_metrics.wallDurationMs(),
-                cfg.storage_mode.label(),
-            });
+            try printBuildSuccessful(stdout, build_metrics.wallDurationMs(), "native Android, {s}", .{cfg.storage_mode.label()});
         }
 
         if (cfg.show_metrics) {
@@ -632,6 +701,7 @@ fn runCli(init: std.process.Init) !u8 {
     var cas = try cas_mod.CacheStore.init(gpa, io, cache_dir, cfg.cache_max_bytes);
     defer cas.deinit();
     cas.setMetrics(&build_metrics);
+    cas.remote = remote_cache;
 
     const stat_path = if (compat_report.overall == .full_native)
         try fs_util.path.join(gpa, &.{ ws.root_dir, ".eldrag", "stat-cache.json" })
@@ -682,14 +752,14 @@ fn runCli(init: std.process.Init) !u8 {
             try stdout.flush();
         }
 
+        eldrag.progress.init(io, init.environ_map, cfg.console, cfg.quiet, cfg.verbose);
+        defer eldrag.progress.deinit();
         var bres = try gradle_bridge.executeEphemeralBridge(
             gpa,
             io,
             &ws,
             &cas,
-            &stat_cache,
             init.environ_map,
-            &toolchains,
             &build_metrics,
             stdout,
             .{
@@ -703,20 +773,11 @@ fn runCli(init: std.process.Init) !u8 {
         defer bres.deinit();
 
         build_metrics.finish();
-
-        if (!cfg.quiet) {
-            for (build_metrics.tasks.items) |tm| {
-                try stdout.print("> Task {s} {s} ({d} ms)\n", .{
-                    tm.task_name,
-                    tm.status.label(),
-                    tm.duration_ms,
-                });
-            }
-        }
+        eldrag.progress.stop();
 
         if (bres.status == .failed) {
-            try stderr.print("\nFAILURE in bridge: {s}\n", .{bres.error_msg orelse "unknown error"});
-            try stderr.print("BUILD FAILED in {d} ms\n", .{build_metrics.wallDurationMs()});
+            try stderr.print("\n{s}FAILURE in bridge:{s} {s}\n", .{ paint(.red), unpaint(), bres.error_msg orelse "unknown error" });
+            try printBuildFailed(stderr, build_metrics.wallDurationMs());
             try stdout.flush();
             try stderr.flush();
             return 1;
@@ -730,10 +791,7 @@ fn runCli(init: std.process.Init) !u8 {
                     out.sha256[0..12],
                 });
             }
-            try stdout.print("\nBUILD SUCCESSFUL in {d} ms (bridge {s})\n", .{
-                build_metrics.wallDurationMs(),
-                bres.status.label(),
-            });
+            try printBuildSuccessful(stdout, build_metrics.wallDurationMs(), "bridge {s}", .{bres.status.label()});
         }
 
         if (cfg.show_metrics) {
@@ -749,6 +807,11 @@ fn runCli(init: std.process.Init) !u8 {
         try stderr.flush();
         return 0;
     }
+
+    // Before the compiler is fetched: on a fresh machine that is the first long wait.
+    try stdout.flush();
+    eldrag.progress.init(io, init.environ_map, cfg.console, cfg.quiet, cfg.verbose);
+    defer eldrag.progress.deinit();
 
     var needs_kotlin = false;
     var kotlin_ver: []const u8 = "2.1.20";
@@ -767,11 +830,14 @@ fn runCli(init: std.process.Init) !u8 {
         }
     }
     if ((needs_kotlin and compat_report.overall == .full_native) or cfg.kotlinc_path != null) {
+        eldrag.progress.step("Preparing the Kotlin compiler");
+        defer eldrag.progress.idle();
         try toolchains.ensureKotlin(.{
             .kotlinc_override = cfg.kotlinc_path,
             .kotlin_version = kotlin_ver,
             .offline = cfg.offline,
             .require_exact_version = require_exact_kotlin,
+            .embeddable_only = usesCompilerPlugins(&ws),
         }, &cas);
     }
 
@@ -787,6 +853,7 @@ fn runCli(init: std.process.Init) !u8 {
         .{
             .no_cache = cfg.no_cache,
             .rerun_tasks = cfg.rerun_tasks,
+            .test_filters = cfg.test_filters.items,
             .offline = cfg.offline,
             .conflict_strategy = cfg.conflict_strategy,
             .local_m2_dir = local_m2,
@@ -824,6 +891,7 @@ fn runCli(init: std.process.Init) !u8 {
     }
 
     if (cfg.command == .run_app) {
+        eldrag.progress.terminalOnly();
         const target_sel: ?[]const u8 = if (cfg.positional.items.len > 0) cfg.positional.items[0] else null;
         const proj = if (target_sel) |ts|
             ws.findProject(ts) orelse {
@@ -852,21 +920,16 @@ fn runCli(init: std.process.Init) !u8 {
         );
         defer sum.deinit();
 
+        eldrag.progress.stop();
         if (!sum.success) {
             try printFailures(&sum, stderr);
             try stderr.flush();
             return 1;
         }
 
-        const app_res = try plan.runApplication(proj.path, cfg.run_args.items);
-        defer {
-            gpa.free(app_res.stdout);
-            gpa.free(app_res.stderr);
-        }
-        if (app_res.stdout.len > 0) try stdout.writeAll(app_res.stdout);
-        if (app_res.stderr.len > 0) try stderr.writeAll(app_res.stderr);
         try stdout.flush();
         try stderr.flush();
+        const app_res = try plan.runApplication(proj.path, cfg.run_args.items, .inherit);
         return app_res.exit_code;
     }
 
@@ -888,22 +951,15 @@ fn runCli(init: std.process.Init) !u8 {
     defer sum.deinit();
 
     build_metrics.finish();
-
-    if (!cfg.quiet) {
-        for (build_metrics.tasks.items) |tm| {
-            if (!cfg.verbose and tm.status == .up_to_date and isAliasTask(tm.task_name)) continue;
-            try stdout.print("> Task {s} {s} ({d} ms)\n", .{
-                tm.task_name,
-                tm.status.label(),
-                tm.duration_ms,
-            });
-        }
-    }
+    eldrag.progress.stop();
 
     if (!sum.success) {
         try printFailures(&sum, stderr);
-        try stderr.print("\nBUILD FAILED in {d} ms ({d} failed, {d} skipped, {d} executed)\n", .{
-            build_metrics.wallDurationMs(),
+        var took: [24]u8 = undefined;
+        try stderr.print("\n{s}BUILD FAILED{s} in {s} ({d} failed, {d} skipped, {d} executed)\n", .{
+            paint(.red),
+            unpaint(),
+            eldrag.progress.duration(&took, build_metrics.wallDurationMs()),
             sum.failed,
             sum.skipped,
             sum.executed,
@@ -914,8 +970,7 @@ fn runCli(init: std.process.Init) !u8 {
     }
 
     if (!cfg.quiet) {
-        try stdout.print("\nBUILD SUCCESSFUL in {d} ms ({d} executed, {d} from-cache, {d} up-to-date)\n", .{
-            build_metrics.wallDurationMs(),
+        try printBuildSuccessful(stdout, build_metrics.wallDurationMs(), "{d} executed, {d} from-cache, {d} up-to-date", .{
             sum.executed,
             sum.from_cache,
             sum.up_to_date,
@@ -936,10 +991,24 @@ fn runCli(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn isAliasTask(qname: []const u8) bool {
-    return std.mem.endsWith(u8, qname, ":classes") or
-        std.mem.endsWith(u8, qname, ":assemble") or
-        std.mem.endsWith(u8, qname, ":build");
+fn paint(color: eldrag.progress.Color) []const u8 {
+    return eldrag.progress.paint(color);
+}
+
+fn unpaint() []const u8 {
+    return eldrag.progress.unpaint();
+}
+
+fn printBuildSuccessful(w: *Io.Writer, ms: i64, comptime fmt: []const u8, args: anytype) !void {
+    var took: [24]u8 = undefined;
+    try w.print("\n{s}{s}BUILD SUCCESSFUL{s} in {s} (", .{ paint(.bold), paint(.green), unpaint(), eldrag.progress.duration(&took, ms) });
+    try w.print(fmt, args);
+    try w.writeAll(")\n");
+}
+
+fn printBuildFailed(w: *Io.Writer, ms: i64) !void {
+    var took: [24]u8 = undefined;
+    try w.print("{s}BUILD FAILED{s} in {s}\n", .{ paint(.red), unpaint(), eldrag.progress.duration(&took, ms) });
 }
 
 fn printFailures(sum: *const scheduler.ScheduleSummary, stderr: *Io.Writer) !void {
@@ -1141,84 +1210,203 @@ fn handleCacheCommand(
     }
 }
 
-fn detectRequestedAndroidBuildType(selectors: []const []const u8) []const u8 {
-    for (selectors) |sel| {
-        if (std.mem.indexOf(u8, sel, "Release") != null or std.mem.indexOf(u8, sel, "release") != null) {
-            return "release";
+const AndroidTask = struct {
+    verb: enum { build, assemble, bundle, install, unit_test, device_test, lint },
+    /// The variant part: `FreeDebug`, `Release`, or empty.
+    suffix: []const u8,
+};
+
+fn parseAndroidTask(selector: []const u8) ?AndroidTask {
+    const task = selector[if (std.mem.lastIndexOfScalar(u8, selector, ':')) |i| i + 1 else 0..];
+    if (std.mem.eql(u8, task, "build")) return .{ .verb = .build, .suffix = "" };
+    if (std.mem.startsWith(u8, task, "connected") and std.mem.endsWith(u8, task, "AndroidTest")) {
+        return .{ .verb = .device_test, .suffix = task["connected".len .. task.len - "AndroidTest".len] };
+    }
+    // `test`, `testDebugUnitTest`
+    if (std.mem.eql(u8, task, "test")) return .{ .verb = .unit_test, .suffix = "" };
+    if (std.mem.startsWith(u8, task, "test") and std.mem.endsWith(u8, task, "UnitTest")) {
+        return .{ .verb = .unit_test, .suffix = task["test".len .. task.len - "UnitTest".len] };
+    }
+    inline for (.{ "assemble", "bundle", "install", "lint" }) |verb| {
+        if (std.mem.startsWith(u8, task, verb)) {
+            const suffix = task[verb.len..];
+            if (suffix.len == 0 or std.ascii.isUpper(suffix[0])) return .{ .verb = @field(@FieldType(AndroidTask, "verb"), verb), .suffix = suffix };
         }
     }
-    return "debug";
+    return null;
 }
 
-/// The first selector the native Android build would silently turn into a plain debug build, if any.
-fn unsupportedAndroidTask(selectors: []const []const u8) ?[]const u8 {
-    var builds = selectors.len == 0;
-    for (selectors) |sel| {
-        const task = sel[if (std.mem.lastIndexOfScalar(u8, sel, ':')) |i| i + 1 else 0..];
-        if (std.mem.eql(u8, task, "clean")) continue; // nothing is kept between builds to clean
-        for ([_][]const u8{ "build", "assemble", "assembleDebug", "assembleRelease", "bundle", "bundleDebug", "bundleRelease" }) |name| {
-            if (std.mem.eql(u8, task, name)) break;
-        } else return sel;
-        builds = true;
-    }
-    return if (builds) null else selectors[0];
-}
+const AndroidBuild = struct {
+    ref: eldrag.android.variant.Ref,
+    bundle: bool,
+    install: bool = false,
+    unit_test: bool = false,
+    device_test: bool = false,
+    lint: bool = false,
+};
 
-/// Prints what the native Android build will not honour. True when it must not build at all.
-fn reportIgnoredSettings(ws: anytype, quiet: bool, bc_specs: []const []const u8, w: *std.Io.Writer) !bool {
-    var refused = false;
+const AndroidPlan = union(enum) {
+    builds: []const AndroidBuild,
+    /// A selector this build cannot run.
+    unsupported: []const u8,
+};
+
+/// Logins for the repositories that declare `credentials {}`. A value that cannot be read is named, never shown.
+fn repositoryAuth(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, ws: *const model.WorkspaceConfig, w: *Io.Writer) ![]const eldrag.deps.resolver.RepoAuth {
+    const signing = eldrag.android.signing;
+    var out: std.ArrayList(eldrag.deps.resolver.RepoAuth) = .empty;
     for (ws.projects.items) |*proj| {
-        if (proj.hasPlugin(.android_test)) continue; // test-only modules are never part of the app
-        issues: for (proj.compat_issues.items) |ci| {
-            const flavors = std.mem.eql(u8, ci.code, "UNSUPPORTED_FLAVORS");
-            const fatal = flavors and proj.hasPlugin(.android_app);
-            if (fatal) {
-                refused = true;
-            } else {
-                if (quiet) continue;
-                for ([_][]const u8{ "IGNORED_SETTING", "IGNORED_BUILD_CONFIG", "UNSUPPORTED_FLAVORS", "COMPAT_DEP", "COMPAT_DEP_COND" }) |code| {
-                    if (std.mem.eql(u8, ci.code, code)) break;
-                } else continue;
-                if (std.mem.eql(u8, ci.code, "IGNORED_BUILD_CONFIG")) {
-                    for (bc_specs) |spec| { // Type:NAME=ENV_VAR supplies the field after all
-                        const from = (std.mem.indexOfScalar(u8, spec, ':') orelse continue) + 1;
-                        const to = std.mem.indexOfScalarPos(u8, spec, from, '=') orelse continue;
-                        var key_buf: [160]u8 = undefined;
-                        const key = std.fmt.bufPrint(&key_buf, "buildConfigField {s} ", .{spec[from..to]}) catch continue;
-                        if (std.mem.startsWith(u8, ci.message, key)) continue :issues;
-                    }
+        const all = try std.mem.concat(a, model.RepoSpec, &.{ proj.repositories.items, proj.publish.repositories.items });
+        next: for (all) |repo| {
+            const c = repo.credentials orelse continue;
+            for (out.items) |have| {
+                if (std.mem.eql(u8, have.url, repo.url)) continue :next;
+            }
+            const ctx: signing.Context = .{ .io = io, .env = env, .root_dir = ws.root_dir, .module_dir = proj.dir };
+            if (c.header_name) |name| {
+                if (try signing.value(a, ctx, c.header_value)) |v| {
+                    try out.append(a, .{ .url = repo.url, .header = .{ .name = name, .value = v } });
+                    continue;
+                }
+            } else if (try signing.value(a, ctx, c.username)) |user| {
+                if (try signing.value(a, ctx, c.password)) |password| {
+                    const plain = try std.fmt.allocPrint(a, "{s}:{s}", .{ user, password });
+                    const encoder = std.base64.standard.Encoder;
+                    const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(plain.len)), plain);
+                    try out.append(a, .{ .url = repo.url, .header = .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Basic {s}", .{encoded}) } });
+                    continue;
                 }
             }
-            try w.print("{s}:{d}: {s}: {s}\n", .{ ci.file, ci.line, if (fatal) "error" else "warning", ci.message });
+            try w.print("warning: cannot read the credentials for {s}\n", .{repo.url});
         }
-        if (refused) try w.writeAll("eldrag: not building: the output would not match what Gradle produces. Use --use-gradle-bridge.\n");
     }
-    return refused;
+    return out.items;
 }
 
-test "only the tasks the native Android build really runs are accepted" {
-    const testing = std.testing;
-    try testing.expect(unsupportedAndroidTask(&.{}) == null);
-    try testing.expect(unsupportedAndroidTask(&.{ "clean", ":app:assembleRelease" }) == null);
-    try testing.expectEqualStrings("assembleBeta", unsupportedAndroidTask(&.{"assembleBeta"}).?);
-    try testing.expectEqualStrings(":app:installDebug", unsupportedAndroidTask(&.{":app:installDebug"}).?);
-    try testing.expectEqualStrings("clean", unsupportedAndroidTask(&.{"clean"}).?);
+/// The remote cache from `--remote-cache` or the settings script, and its login added to
+/// `repo_auth`. Without one in the script, ELDRAG_REMOTE_CACHE_USERNAME and _PASSWORD apply.
+fn remoteCache(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, ws: *const model.WorkspaceConfig, cfg: *const CliConfig) !?cas_mod.CacheStore.Remote {
+    if (cfg.offline) return null;
+    const declared = ws.remote_cache;
+    const url = cfg.remote_cache_url orelse (if (declared) |d| d.url else return null);
+    // A login written for one server is not sent to another named on the command line.
+    const own = if (declared) |d| (if (std.mem.eql(u8, d.url, url)) d else null) else null;
+    var push = cfg.remote_cache_push;
+    if (own) |d| {
+        if (d.push) push = true;
+        if (d.push_env) |name| {
+            if (env) |e| push = push or e.get(name) != null;
+        }
+    }
+    const signing = eldrag.android.signing;
+    const ctx: signing.Context = .{ .io = io, .env = env, .root_dir = ws.root_dir, .module_dir = ws.root_dir };
+    const login: ?model.RepoCredentials = if (own) |d| d.credentials else null;
+    const user = if (login) |c| try signing.value(a, ctx, c.username) else if (env) |e| e.get("ELDRAG_REMOTE_CACHE_USERNAME") else null;
+    const password = if (login) |c| try signing.value(a, ctx, c.password) else if (env) |e| e.get("ELDRAG_REMOTE_CACHE_PASSWORD") else null;
+    if (user != null and password != null) {
+        const plain = try std.fmt.allocPrint(a, "{s}:{s}", .{ user.?, password.? });
+        const encoder = std.base64.standard.Encoder;
+        const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(plain.len)), plain);
+        const auth = [_]eldrag.deps.resolver.RepoAuth{.{ .url = url, .header = .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Basic {s}", .{encoded}) } }};
+        eldrag.deps.resolver.repo_auth = try std.mem.concat(a, eldrag.deps.resolver.RepoAuth, &.{ eldrag.deps.resolver.repo_auth, &auth });
+    }
+    return .{ .url = url, .push = push };
 }
 
-fn requestsAndroidBundle(selectors: []const []const u8) bool {
-    for (selectors) |sel| {
-        const task = sel[if (std.mem.lastIndexOfScalar(u8, sel, ':')) |i| i + 1 else 0..];
-        for ([_][]const u8{ "bundle", "bundleDebug", "bundleRelease" }) |name| {
-            if (std.mem.eql(u8, task, name)) return true;
+/// Compiler plugins and kapt need the embeddable compiler.
+fn usesCompilerPlugins(ws: *const model.WorkspaceConfig) bool {
+    for (ws.projects.items) |*p| {
+        for ([_]model.PluginKind{ .kotlin_serialization, .kotlin_allopen, .kotlin_spring, .kotlin_noarg, .kotlin_jpa, .kotlin_kapt }) |kind| {
+            if (p.hasPlugin(kind)) return true;
         }
     }
     return false;
 }
 
-test "requestsAndroidBundle matches Gradle bundle tasks only" {
-    try std.testing.expect(requestsAndroidBundle(&.{":app:bundleRelease"}));
-    try std.testing.expect(requestsAndroidBundle(&.{"bundleDebug"}));
-    try std.testing.expect(!requestsAndroidBundle(&.{ "assembleRelease", ":bundle:build" }));
+/// Which variants the selectors ask for. Like Gradle, `assembleDebug` means every flavor's debug.
+fn planAndroidBuilds(a: Allocator, android: model.AndroidConfig, selectors: []const []const u8, release_flag: bool) !AndroidPlan {
+    const variant = eldrag.android.variant;
+    var builds: std.ArrayList(AndroidBuild) = .empty;
+    var asked = false;
+    for (selectors) |sel| {
+        if (std.mem.endsWith(u8, sel, "clean")) continue; // nothing is kept between builds to clean
+        const task = parseAndroidTask(sel) orelse return .{ .unsupported = sel };
+        asked = true;
+        // A bare `build`, `assemble` or `bundle` stays a single debug build per flavor.
+        const suffix = if (task.suffix.len > 0) task.suffix else if (release_flag) "Release" else "Debug";
+        const refs = try variant.select(a, android, suffix);
+        if (refs.len == 0) return .{ .unsupported = sel };
+        // As in Gradle, installing names one variant.
+        if (task.verb == .install and (task.suffix.len == 0 or refs.len > 1)) return .{ .unsupported = sel };
+        next: for (refs) |ref| {
+            const bundle = task.verb == .bundle;
+            const unit_test = task.verb == .unit_test;
+            const device_test = task.verb == .device_test;
+            const lint = task.verb == .lint;
+            for (builds.items) |*have| {
+                if (have.bundle == bundle and have.unit_test == unit_test and have.device_test == device_test and have.lint == lint and std.mem.eql(u8, try have.ref.name(a), try ref.name(a))) {
+                    if (task.verb == .install) have.install = true;
+                    continue :next;
+                }
+            }
+            try builds.append(a, .{ .ref = ref, .bundle = bundle, .install = task.verb == .install, .unit_test = unit_test, .device_test = device_test, .lint = lint });
+        }
+    }
+    if (!asked) {
+        if (selectors.len > 0) return .{ .unsupported = selectors[0] };
+        for (try variant.select(a, android, if (release_flag) "Release" else "Debug")) |ref| try builds.append(a, .{ .ref = ref, .bundle = false });
+    }
+    return .{ .builds = builds.items };
+}
+
+/// Prints what the native Android build will not honour.
+fn reportIgnoredSettings(ws: anytype, quiet: bool, bc_specs: []const []const u8, w: *std.Io.Writer) !void {
+    for (ws.projects.items) |*proj| {
+        if (proj.hasPlugin(.android_test)) continue; // test-only modules are never part of the app
+        if (!quiet and proj.isAndroid()) {
+            for (proj.custom_tasks.items) |task| try w.print("{s}: warning: custom task `{s}` is not run\n", .{ proj.path, task.name });
+        }
+        issues: for (proj.compat_issues.items) |ci| {
+            if (quiet) continue;
+            for ([_][]const u8{ "IGNORED_SETTING", "IGNORED_BUILD_CONFIG", "COMPAT_DEP", "COMPAT_DEP_COND", "COMPAT_DSL" }) |code| {
+                if (std.mem.eql(u8, ci.code, code)) break;
+            } else continue;
+            if (std.mem.eql(u8, ci.code, "IGNORED_BUILD_CONFIG")) {
+                for (bc_specs) |spec| { // Type:NAME=ENV_VAR supplies the field after all
+                    const from = (std.mem.indexOfScalar(u8, spec, ':') orelse continue) + 1;
+                    const to = std.mem.indexOfScalarPos(u8, spec, from, '=') orelse continue;
+                    var key_buf: [160]u8 = undefined;
+                    const key = std.fmt.bufPrint(&key_buf, "buildConfigField {s} ", .{spec[from..to]}) catch continue;
+                    if (std.mem.startsWith(u8, ci.message, key)) continue :issues;
+                }
+            }
+            try w.print("{s}:{d}: warning: {s}\n", .{ ci.file, ci.line, ci.message });
+        }
+    }
+}
+
+test "task names pick variants" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain: model.AndroidConfig = .{};
+    const flavored: model.AndroidConfig = .{ .flavors = &.{ .{ .name = "free" }, .{ .name = "paid" } }, .build_types = &.{.{ .name = "beta" }} };
+
+    const none = try planAndroidBuilds(a, plain, &.{}, false);
+    try testing.expectEqualStrings("debug", none.builds[0].ref.build_type);
+    const two = try planAndroidBuilds(a, plain, &.{ "clean", ":app:assembleRelease", "bundleRelease" }, false);
+    try testing.expectEqual(@as(usize, 2), two.builds.len);
+    try testing.expect(two.builds[1].bundle);
+    try testing.expectEqual(@as(usize, 2), (try planAndroidBuilds(a, flavored, &.{"assembleBeta"}, false)).builds.len);
+    try testing.expectEqual(@as(usize, 1), (try planAndroidBuilds(a, flavored, &.{"assemblePaidBeta"}, false)).builds.len);
+    try testing.expectEqualStrings("assembleBeta", (try planAndroidBuilds(a, plain, &.{"assembleBeta"}, false)).unsupported);
+    try testing.expectEqualStrings("clean", (try planAndroidBuilds(a, plain, &.{"clean"}, false)).unsupported);
+    const installed = try planAndroidBuilds(a, plain, &.{ "assembleDebug", "installDebug" }, false);
+    try testing.expectEqual(@as(usize, 1), installed.builds.len);
+    try testing.expect(installed.builds[0].install);
+    try testing.expectEqualStrings("installDebug", (try planAndroidBuilds(a, flavored, &.{"installDebug"}, false)).unsupported);
+    try testing.expectEqualStrings(":app:publish", (try planAndroidBuilds(a, plain, &.{":app:publish"}, false)).unsupported);
 }
 
 fn resolveCacheDir(gpa: Allocator, cfg: *const CliConfig, env_map: *const std.process.Environ.Map) ![]u8 {
@@ -1245,7 +1433,9 @@ fn writeHelp(w: *Io.Writer) !void {
         \\
         \\COMMANDS:
         \\  build [tasks...]       Build specified tasks (default: build)
-        \\                         Android: bundleRelease / bundleDebug produce a .aab
+        \\                         JVM libraries with maven-publish: publish, publishToMavenLocal
+        \\                         Android (<V> = variant): assemble<V>, bundle<V> (.aab),
+        \\                         install<V>, test<V>UnitTest, connected<V>AndroidTest, lint<V>
         \\  run [project] [-- ...] Run application mainClass for project
         \\  tasks                  List all discovered projects and tasks
         \\  deps [project]         Resolve and display dependency graph & conflicts
@@ -1266,6 +1456,7 @@ fn writeHelp(w: *Io.Writer) !void {
         \\      --offline                  Disable remote repository HTTP requests
         \\      --conflict-strategy <mode> Maven conflict resolution: highest (default) | nearest
         \\      --kotlinc <path>           Explicit kotlinc compiler executable path
+        \\      --console <mode>           Progress display: auto (live on a terminal), plain or rich
         \\      --metrics                  Print detailed build & resource metrics summary
         \\      --metrics-json <path>      Export build metrics report as JSON
         \\      --continue                 Continue building unrelated tasks on failure
@@ -1273,6 +1464,9 @@ fn writeHelp(w: *Io.Writer) !void {
         \\      --ephemeral                Use-and-throw mode (default: 0 persistent cache, 0 intermediates)
         \\      --keep-deps                Retain only raw Maven downloads in CAS, discard intermediates
         \\      --persistent-cache         Enable full persistent CAS action cache
+        \\      --remote-cache <url>       Share action results over HTTP (also read from settings buildCache)
+        \\      --remote-cache-push        Upload results to the remote cache, not just read them
+        \\      --tests <pattern>          Run only matching test classes or methods (repeatable)
         \\      --abi <csv>                Filter Android ABIs (e.g. arm64-v8a)
         \\  -o, --output <path>            Override output APK/AAB path
         \\      --release                  Build release variant instead of debug

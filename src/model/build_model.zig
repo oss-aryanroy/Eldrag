@@ -9,6 +9,15 @@ pub const PluginKind = enum {
     kotlin_jvm,
     kotlin_android,
     kotlin_compose,
+    kotlin_kapt,
+    kotlin_serialization,
+    kotlin_parcelize,
+    kotlin_allopen,
+    kotlin_spring,
+    kotlin_noarg,
+    kotlin_jpa,
+    hilt,
+    room,
     ksp,
     groovy,
     android_app,
@@ -16,6 +25,7 @@ pub const PluginKind = enum {
     android_test,
     baselineprofile,
     react_native,
+    maven_publish,
     google_services,
     firebase_crashlytics,
     unknown,
@@ -28,8 +38,18 @@ pub const PluginKind = enum {
             .kotlin_jvm => "org.jetbrains.kotlin.jvm",
             .kotlin_android => "org.jetbrains.kotlin.android",
             .kotlin_compose => "org.jetbrains.kotlin.plugin.compose",
+            .kotlin_kapt => "org.jetbrains.kotlin.kapt",
+            .kotlin_serialization => "org.jetbrains.kotlin.plugin.serialization",
+            .kotlin_parcelize => "org.jetbrains.kotlin.plugin.parcelize",
+            .kotlin_allopen => "org.jetbrains.kotlin.plugin.allopen",
+            .kotlin_spring => "org.jetbrains.kotlin.plugin.spring",
+            .kotlin_noarg => "org.jetbrains.kotlin.plugin.noarg",
+            .kotlin_jpa => "org.jetbrains.kotlin.plugin.jpa",
+            .hilt => "com.google.dagger.hilt.android",
+            .room => "androidx.room",
             .ksp => "com.google.devtools.ksp",
             .groovy => "groovy",
+            .maven_publish => "maven-publish",
             .android_app => "com.android.application",
             .android_lib => "com.android.library",
             .android_test => "com.android.test",
@@ -46,6 +66,7 @@ pub const PluginKind = enum {
         if (std.mem.eql(u8, id, "java-library")) return .java_library;
         if (std.mem.eql(u8, id, "application")) return .application;
         if (std.mem.eql(u8, id, "groovy")) return .groovy;
+        if (std.mem.eql(u8, id, "maven-publish")) return .maven_publish;
         if (std.mem.eql(u8, id, "org.jetbrains.kotlin.jvm") or std.mem.eql(u8, id, "kotlin-jvm") or std.mem.eql(u8, id, "kotlin")) {
             return .kotlin_jvm;
         }
@@ -53,7 +74,29 @@ pub const PluginKind = enum {
             return .kotlin_android;
         }
         if (std.mem.eql(u8, id, "org.jetbrains.kotlin.plugin.compose")) return .kotlin_compose;
+        if (std.mem.eql(u8, id, "org.jetbrains.kotlin.kapt") or std.mem.eql(u8, id, "kotlin-kapt")) return .kotlin_kapt;
         if (std.mem.eql(u8, id, "com.google.devtools.ksp")) return .ksp;
+        const aliases = [_]struct { []const u8, PluginKind }{
+            .{ "org.jetbrains.kotlin.plugin.serialization", .kotlin_serialization },
+            .{ "kotlinx-serialization", .kotlin_serialization },
+            .{ "kotlin-serialization", .kotlin_serialization },
+            .{ "org.jetbrains.kotlin.plugin.parcelize", .kotlin_parcelize },
+            .{ "kotlin-parcelize", .kotlin_parcelize },
+            .{ "org.jetbrains.kotlin.plugin.allopen", .kotlin_allopen },
+            .{ "kotlin-allopen", .kotlin_allopen },
+            .{ "org.jetbrains.kotlin.plugin.spring", .kotlin_spring },
+            .{ "kotlin-spring", .kotlin_spring },
+            .{ "org.jetbrains.kotlin.plugin.noarg", .kotlin_noarg },
+            .{ "kotlin-noarg", .kotlin_noarg },
+            .{ "org.jetbrains.kotlin.plugin.jpa", .kotlin_jpa },
+            .{ "kotlin-jpa", .kotlin_jpa },
+            .{ "com.google.dagger.hilt.android", .hilt },
+            .{ "dagger.hilt.android.plugin", .hilt },
+            .{ "androidx.room", .room },
+        };
+        for (aliases) |alias| {
+            if (std.mem.eql(u8, id, alias[0])) return alias[1];
+        }
         if (std.mem.eql(u8, id, "com.android.application")) return .android_app;
         if (std.mem.eql(u8, id, "com.android.library")) return .android_lib;
         if (std.mem.eql(u8, id, "com.android.test")) return .android_test;
@@ -92,9 +135,19 @@ pub const RepoKind = enum {
     }
 };
 
+/// Where a repository's login comes from. Values are only read when the build runs.
+pub const RepoCredentials = struct {
+    username: ?ValueRef = null,
+    password: ?ValueRef = null,
+    /// `HttpHeaderCredentials`: a header of this name instead of basic auth.
+    header_name: ?[]const u8 = null,
+    header_value: ?ValueRef = null,
+};
+
 pub const RepoSpec = struct {
     kind: RepoKind,
     url: []const u8,
+    credentials: ?RepoCredentials = null,
 
     pub fn mavenCentral() RepoSpec {
         return .{ .kind = .maven_central, .url = "https://repo1.maven.org/maven2" };
@@ -117,10 +170,14 @@ pub const DepScope = enum {
     debug_implementation,
     release_implementation,
     ksp,
+    kapt,
+    annotation_processor,
     baseline_profile,
     test_implementation,
     test_compile_only,
     test_runtime_only,
+    android_test_implementation,
+    test_annotation_processor,
 
     pub fn label(self: DepScope) []const u8 {
         return switch (self) {
@@ -131,10 +188,14 @@ pub const DepScope = enum {
             .debug_implementation => "debugImplementation",
             .release_implementation => "releaseImplementation",
             .ksp => "ksp",
+            .kapt => "kapt",
+            .annotation_processor => "annotationProcessor",
             .baseline_profile => "baselineProfile",
             .test_implementation => "testImplementation",
             .test_compile_only => "testCompileOnly",
             .test_runtime_only => "testRuntimeOnly",
+            .android_test_implementation => "androidTestImplementation",
+            .test_annotation_processor => "testAnnotationProcessor",
         };
     }
 
@@ -146,16 +207,20 @@ pub const DepScope = enum {
         if (std.mem.eql(u8, s, "debugImplementation")) return .debug_implementation;
         if (std.mem.eql(u8, s, "releaseImplementation")) return .release_implementation;
         if (std.mem.eql(u8, s, "ksp")) return .ksp;
+        if (std.mem.eql(u8, s, "kapt")) return .kapt;
+        if (std.mem.eql(u8, s, "annotationProcessor")) return .annotation_processor;
         if (std.mem.eql(u8, s, "baselineProfile")) return .baseline_profile;
         if (std.mem.eql(u8, s, "testImplementation") or std.mem.eql(u8, s, "testCompile")) return .test_implementation;
         if (std.mem.eql(u8, s, "testCompileOnly")) return .test_compile_only;
         if (std.mem.eql(u8, s, "testRuntimeOnly") or std.mem.eql(u8, s, "testRuntime")) return .test_runtime_only;
+        if (std.mem.eql(u8, s, "androidTestImplementation")) return .android_test_implementation;
+        if (std.mem.eql(u8, s, "testAnnotationProcessor")) return .test_annotation_processor;
         return null;
     }
 
     pub fn isTest(self: DepScope) bool {
         return switch (self) {
-            .test_implementation, .test_compile_only, .test_runtime_only => true,
+            .test_implementation, .test_compile_only, .test_runtime_only, .android_test_implementation, .test_annotation_processor => true,
             else => false,
         };
     }
@@ -212,6 +277,8 @@ pub const DependencyTarget = union(enum) {
 pub const DependencyDecl = struct {
     scope: DepScope,
     target: DependencyTarget,
+    /// `free` in `freeImplementation`: only variants with that flavor or build type get it.
+    variant: ?[]const u8 = null,
 };
 
 pub const JavaConfig = struct {
@@ -221,12 +288,29 @@ pub const JavaConfig = struct {
     main_class: ?[]const u8 = null,
     default_jvm_args: []const []const u8 = &.{},
     test_jvm_args: []const []const u8 = &.{},
+    test_system_properties: []const KeyValPair = &.{},
+    test_environment: []const KeyValPair = &.{},
+    sources_jar: bool = false,
+    javadoc_jar: bool = false,
+};
+
+/// `publishing {}`: what `maven-publish` uploads, and where.
+pub const PublishConfig = struct {
+    group: ?[]const u8 = null,
+    artifact: ?[]const u8 = null,
+    version: ?[]const u8 = null,
+    /// The elements of the publication's `pom {}` block, as XML.
+    pom: []const u8 = "",
+    /// A url may start with `$buildDir`, `$rootBuildDir` or `$rootDir`; "" is one the parser cannot read.
+    repositories: std.ArrayList(RepoSpec) = .empty,
 };
 
 pub const KotlinConfig = struct {
     jvm_target: ?[]const u8 = null,
     jvm_default: ?[]const u8 = null,
     version: ?[]const u8 = null,
+    all_open_annotations: []const []const u8 = &.{},
+    no_arg_annotations: []const []const u8 = &.{},
 };
 
 pub const KeyValPair = struct {
@@ -247,6 +331,8 @@ pub const ValueRef = struct {
     key: []const u8,
     file: []const u8 = "",
     file_from_root: bool = false,
+    /// The right side of `?:`.
+    fallback: ?*const ValueRef = null,
 };
 
 /// One `signingConfigs` entry. Left out of `inspect --json`, since a script may hold literal passwords.
@@ -258,6 +344,66 @@ pub const SigningConfig = struct {
     key_alias: ?ValueRef = null,
     key_password: ?ValueRef = null,
 };
+
+/// One `buildTypes` or `productFlavors` entry: whatever it overrides.
+pub const Overlay = struct {
+    name: []const u8,
+    dimension: ?[]const u8 = null,
+    init_with: ?[]const u8 = null,
+    matching_fallback: ?[]const u8 = null,
+    debuggable: ?bool = null,
+    minify: ?bool = null,
+    shrink_resources: ?bool = null,
+    application_id: ?[]const u8 = null,
+    application_id_suffix: ?[]const u8 = null,
+    version_code: ?u32 = null,
+    version_name: ?[]const u8 = null,
+    version_name_suffix: ?[]const u8 = null,
+    min_sdk: ?[]const u8 = null,
+    target_sdk: ?[]const u8 = null,
+    signing: ?[]const u8 = null,
+    proguard_files: []const []const u8 = &.{},
+    manifest_placeholders: []const KeyValPair = &.{},
+    build_config_fields: []const BuildConfigEntry = &.{},
+    /// `missingDimensionStrategy`: dimension and the library flavor to take, in order of preference.
+    missing_dimensions: []const KeyValPair = &.{},
+
+    /// `over` wins; lists are appended.
+    pub fn merge(self: Overlay, a: Allocator, over: Overlay) !Overlay {
+        var out = self;
+        const info = @typeInfo(Overlay).@"struct";
+        inline for (info.field_names, info.field_types) |field, T| {
+            const v = @field(over, field);
+            switch (@typeInfo(T)) {
+                .optional => if (v != null) {
+                    @field(out, field) = v;
+                },
+                .pointer => |ptr| if (comptime !std.mem.eql(u8, field, "name")) {
+                    if (v.len > 0) @field(out, field) = try std.mem.concat(a, ptr.child, &.{ @field(self, field), v });
+                },
+                else => @compileError("Overlay fields are optionals or slices"),
+            }
+        }
+        if (over.name.len > 0) out.name = over.name;
+        return out;
+    }
+};
+
+/// Merges entries into `list` by name.
+pub fn mergeOverlays(a: Allocator, list: []const Overlay, more: []const Overlay) ![]const Overlay {
+    var out: std.ArrayList(Overlay) = .empty;
+    try out.appendSlice(a, list);
+    next: for (more) |m| {
+        for (out.items) |*have| {
+            if (std.mem.eql(u8, have.name, m.name)) {
+                have.* = try have.merge(a, m);
+                continue :next;
+            }
+        }
+        try out.append(a, m);
+    }
+    return out.items;
+}
 
 pub const AndroidConfig = struct {
     namespace: ?[]const u8 = null,
@@ -271,13 +417,10 @@ pub const AndroidConfig = struct {
     ndk_version: ?[]const u8 = null,
     has_release_keystore: bool = false,
     signing_configs: []const SigningConfig = &.{},
-    /// The `signingConfigs` name each build type points at.
-    release_signing: ?[]const u8 = null,
-    debug_signing: ?[]const u8 = null,
+    build_types: []const Overlay = &.{},
+    flavors: []const Overlay = &.{},
+    flavor_dimensions: []const []const u8 = &.{},
     is_react_native: bool = false,
-    minify_enabled_release: ?bool = null,
-    shrink_resources_release: ?bool = null,
-    proguard_files: []const []const u8 = &.{},
     ksp_version: ?[]const u8 = null,
     ksp_args: []const KeyValPair = &.{},
     cmake_path: ?[]const u8 = null,
@@ -285,10 +428,20 @@ pub const AndroidConfig = struct {
     compose_enabled: bool = false,
     build_config_enabled: bool = false,
     prefab_enabled: bool = false,
+    aidl_enabled: bool = false,
+    view_binding_enabled: bool = false,
+    test_runner: ?[]const u8 = null,
+    lint_abort_on_error: bool = true,
+    lint_warnings_as_errors: bool = false,
+    lint_disable: []const []const u8 = &.{},
+    lint_baseline: ?[]const u8 = null,
+    data_binding_enabled: bool = false,
+    /// `testOptions.unitTests`
+    unit_tests_return_defaults: bool = false,
+    unit_tests_include_resources: bool = false,
     manifest_placeholders: []const KeyValPair = &.{},
-    debug_manifest_placeholders: []const KeyValPair = &.{},
-    debug_application_id_suffix: ?[]const u8 = null,
     build_config_fields: []const BuildConfigEntry = &.{},
+    missing_dimensions: []const KeyValPair = &.{},
 };
 
 pub const CustomTaskSpec = struct {
@@ -318,6 +471,7 @@ pub const ProjectPatch = struct {
     kotlin: KotlinConfig = .{},
     android: AndroidConfig = .{},
     use_junit_platform: bool = false,
+    publish: PublishConfig = .{},
 
     pub fn addPlugin(self: *ProjectPatch, alloc: Allocator, p: PluginSpec) !void {
         for (self.plugins.items) |*existing| {
@@ -354,6 +508,7 @@ pub const ProjectConfig = struct {
     android: AndroidConfig = .{},
     custom_tasks: std.ArrayList(CustomTaskSpec) = .empty,
     use_junit_platform: bool = false,
+    publish: PublishConfig = .{},
     source_file: ?[]const u8 = null,
     script_sha256: [64]u8 = @splat('0'),
     compat_issues: std.ArrayList(CompatIssue) = .empty,
@@ -373,6 +528,9 @@ pub const ProjectConfig = struct {
         return self.hasPlugin(.kotlin_jvm) or
             self.hasPlugin(.kotlin_android) or
             self.hasPlugin(.kotlin_compose) or
+            self.hasPlugin(.kotlin_kapt) or
+            self.hasPlugin(.kotlin_serialization) or
+            self.hasPlugin(.kotlin_parcelize) or
             self.hasPlugin(.ksp);
     }
 
@@ -420,6 +578,13 @@ pub const ProjectConfig = struct {
         for (patch.plugins.items) |p| try self.addPlugin(alloc, p);
         for (patch.repositories.items) |r| try self.addRepo(alloc, r);
         for (patch.dependencies.items) |d| try self.dependencies.append(alloc, d);
+        if (self.publish.group == null) self.publish.group = patch.publish.group;
+        if (self.publish.artifact == null) self.publish.artifact = patch.publish.artifact;
+        if (self.publish.version == null) self.publish.version = patch.publish.version;
+        if (self.publish.pom.len == 0) self.publish.pom = patch.publish.pom;
+        try self.publish.repositories.appendSlice(alloc, patch.publish.repositories.items);
+        if (patch.java.sources_jar) self.java.sources_jar = true;
+        if (patch.java.javadoc_jar) self.java.javadoc_jar = true;
         if (self.java.source_compat == null) self.java.source_compat = patch.java.source_compat;
         if (self.java.target_compat == null) self.java.target_compat = patch.java.target_compat;
         if (self.java.release == null) self.java.release = patch.java.release;
@@ -440,22 +605,33 @@ pub const ProjectConfig = struct {
         if (self.android.ndk_version == null) self.android.ndk_version = patch.android.ndk_version;
         if (patch.android.has_release_keystore) self.android.has_release_keystore = true;
         if (patch.android.signing_configs.len > 0) self.android.signing_configs = patch.android.signing_configs;
-        if (patch.android.release_signing) |v| self.android.release_signing = v;
-        if (patch.android.debug_signing) |v| self.android.debug_signing = v;
+        if (patch.android.build_types.len > 0) self.android.build_types = try mergeOverlays(alloc, self.android.build_types, patch.android.build_types);
+        if (patch.android.missing_dimensions.len > 0) self.android.missing_dimensions = patch.android.missing_dimensions;
+        if (patch.android.flavors.len > 0) self.android.flavors = try mergeOverlays(alloc, self.android.flavors, patch.android.flavors);
+        if (patch.android.flavor_dimensions.len > 0) self.android.flavor_dimensions = patch.android.flavor_dimensions;
         if (patch.android.is_react_native) self.android.is_react_native = true;
-        if (self.android.minify_enabled_release == null) self.android.minify_enabled_release = patch.android.minify_enabled_release;
-        if (self.android.shrink_resources_release == null) self.android.shrink_resources_release = patch.android.shrink_resources_release;
         if (self.android.ksp_version == null) self.android.ksp_version = patch.android.ksp_version;
         if (self.android.cmake_path == null) self.android.cmake_path = patch.android.cmake_path;
-        if (self.android.debug_application_id_suffix == null) self.android.debug_application_id_suffix = patch.android.debug_application_id_suffix;
         if (patch.android.compose_enabled) self.android.compose_enabled = true;
         if (patch.android.build_config_enabled) self.android.build_config_enabled = true;
         if (patch.android.prefab_enabled) self.android.prefab_enabled = true;
-        if (patch.android.proguard_files.len > 0) {
-            var merged_pg: std.ArrayList([]const u8) = .empty;
-            for (self.android.proguard_files) |pf| try merged_pg.append(alloc, pf);
-            for (patch.android.proguard_files) |pf| try merged_pg.append(alloc, pf);
-            self.android.proguard_files = try merged_pg.toOwnedSlice(alloc);
+        if (patch.android.aidl_enabled) self.android.aidl_enabled = true;
+        if (patch.android.view_binding_enabled) self.android.view_binding_enabled = true;
+        if (self.android.test_runner == null) self.android.test_runner = patch.android.test_runner;
+        if (!patch.android.lint_abort_on_error) self.android.lint_abort_on_error = false;
+        if (patch.android.lint_warnings_as_errors) self.android.lint_warnings_as_errors = true;
+        if (patch.android.lint_disable.len > 0) self.android.lint_disable = patch.android.lint_disable;
+        if (self.android.lint_baseline == null) self.android.lint_baseline = patch.android.lint_baseline;
+        if (patch.android.data_binding_enabled) self.android.data_binding_enabled = true;
+        if (patch.android.unit_tests_return_defaults) self.android.unit_tests_return_defaults = true;
+        if (patch.android.unit_tests_include_resources) self.android.unit_tests_include_resources = true;
+        if (self.java.test_system_properties.len == 0) self.java.test_system_properties = patch.java.test_system_properties;
+        if (self.java.test_environment.len == 0) self.java.test_environment = patch.java.test_environment;
+        if (patch.kotlin.all_open_annotations.len > 0) {
+            self.kotlin.all_open_annotations = try std.mem.concat(alloc, []const u8, &.{ self.kotlin.all_open_annotations, patch.kotlin.all_open_annotations });
+        }
+        if (patch.kotlin.no_arg_annotations.len > 0) {
+            self.kotlin.no_arg_annotations = try std.mem.concat(alloc, []const u8, &.{ self.kotlin.no_arg_annotations, patch.kotlin.no_arg_annotations });
         }
         if (patch.android.ksp_args.len > 0) {
             var merged: std.ArrayList(KeyValPair) = .empty;
@@ -474,12 +650,6 @@ pub const ProjectConfig = struct {
             for (self.android.manifest_placeholders) |x| try merged.append(alloc, x);
             for (patch.android.manifest_placeholders) |x| try merged.append(alloc, x);
             self.android.manifest_placeholders = try merged.toOwnedSlice(alloc);
-        }
-        if (patch.android.debug_manifest_placeholders.len > 0) {
-            var merged: std.ArrayList(KeyValPair) = .empty;
-            for (self.android.debug_manifest_placeholders) |x| try merged.append(alloc, x);
-            for (patch.android.debug_manifest_placeholders) |x| try merged.append(alloc, x);
-            self.android.debug_manifest_placeholders = try merged.toOwnedSlice(alloc);
         }
         if (patch.android.build_config_fields.len > 0) {
             var merged: std.ArrayList(BuildConfigEntry) = .empty;
@@ -506,10 +676,20 @@ pub const SubprojectDecl = struct {
     rel_dir: []const u8, // e.g., "core" or "lib/net"
 };
 
+/// `buildCache { remote(HttpBuildCache) {} }`, or `--remote-cache`.
+pub const RemoteCache = struct {
+    url: []const u8,
+    push: bool = false,
+    /// `push = System.getenv("CI") != null`
+    push_env: ?[]const u8 = null,
+    credentials: ?RepoCredentials = null,
+};
+
 pub const SettingsModel = struct {
     root_name: []const u8 = "app",
     subprojects: std.ArrayList(SubprojectDecl) = .empty,
     shared_repos: std.ArrayList(RepoSpec) = .empty,
+    remote_cache: ?RemoteCache = null,
     compat_issues: std.ArrayList(CompatIssue) = .empty,
 };
 
@@ -521,6 +701,7 @@ pub const WorkspaceConfig = struct {
     rn_root_dir: ?[]const u8 = null,
     settings_file: ?[]const u8 = null,
     settings_sha256: [64]u8 = @splat('0'),
+    remote_cache: ?RemoteCache = null,
     ext_vars: std.StringHashMap([]const u8),
     projects: std.ArrayList(ProjectConfig) = .empty,
 

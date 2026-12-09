@@ -21,6 +21,8 @@ pub const BuildBundleOptions = struct {
     output_aab_path: []const u8,
     /// R8 mapping.txt, embedded so Play can deobfuscate crash reports.
     mapping_path: ?[]const u8 = null,
+    /// The directory holding `dexopt/baseline.prof{,m}`.
+    profile_dir: ?[]const u8 = null,
     scratch_dir: []const u8,
     cas: ?*cas_mod.CacheStore,
     repos: []const model.RepoSpec,
@@ -83,11 +85,15 @@ pub fn buildBundle(
         try argv.append(a, try std.fmt.allocPrint(a, "--metadata-file=com.android.tools.build.obfuscation/proguard.map:{s}", .{mp}));
     }
 
+    if (opts.profile_dir) |dir| {
+        for ([_][]const u8{ "baseline.prof", "baseline.profm" }) |name| {
+            try argv.append(a, try std.fmt.allocPrint(a, "--metadata-file=com.android.tools.build.profiles/{s}:{s}/dexopt/{s}", .{ name, dir, name }));
+        }
+    }
+
     if (build_metrics) |m| m.recordProcessSpawn();
     const proc = try std.process.run(gpa, io, .{
         .argv = argv.items,
-        .stdout_limit = .limited(2 * 1024 * 1024),
-        .stderr_limit = .limited(2 * 1024 * 1024),
     });
     defer {
         gpa.free(proc.stdout);

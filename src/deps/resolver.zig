@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const progress = @import("../progress.zig");
 const fs_util = @import("../fs_util.zig");
 const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
@@ -987,6 +988,7 @@ pub const Resolver = struct {
         for (slots, targets) |slot, cand| {
             if (slot.err) |err| {
                 if (err == error.ArtifactNotFound and !@import("builtin").is_test) {
+                    progress.interrupt();
                     std.debug.print("eldrag: artifact not found: {s}:{s}:{s} (.{s})\n", .{
                         cand.coord.group, cand.coord.artifact, cand.coord.version, cand.coord.ext,
                     });
@@ -1464,6 +1466,55 @@ pub const Resolver = struct {
     }
 };
 
+pub const RepoAuth = struct {
+    /// The repository URL, without a trailing slash.
+    url: []const u8,
+    header: std.http.Header,
+};
+
+/// Set once, before anything is resolved, so every resolver of the build (tools included) can log in.
+pub var repo_auth: []const RepoAuth = &.{};
+
+/// Uploads one file. Redirects are refused: a login must not follow them, and a body cannot be replayed.
+pub fn httpPut(gpa: Allocator, io: Io, url: []const u8, bytes: []const u8) !void {
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var req = try client.request(.PUT, try std.Uri.parse(url), .{ .redirect_behavior = .unhandled, .extra_headers = authFor(url) });
+    defer req.deinit();
+    if (req.connection) |conn| applySocketTimeouts(conn.stream_reader.stream);
+    const body = try gpa.dupe(u8, bytes);
+    defer gpa.free(body);
+    try req.sendBodyComplete(body);
+    const response = try req.receiveHead(&.{});
+    switch (response.head.status) {
+        .ok, .created, .accepted, .no_content => {},
+        else => |status| {
+            progress.interrupt();
+            std.debug.print("eldrag: HTTP {d} uploading {s}\n", .{ @backingInt(status), url });
+            return error.UploadFailed;
+        },
+    }
+}
+
+/// null when the repository has no such file.
+pub fn httpFetch(gpa: Allocator, io: Io, url: []const u8) !?[]u8 {
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    return httpGet(gpa, &client, url, 3);
+}
+
+/// Never over plain HTTP, except to this machine.
+fn authFor(url: []const u8) []const std.http.Header {
+    const local = std.mem.startsWith(u8, url, "http://localhost") or std.mem.startsWith(u8, url, "http://127.0.0.1");
+    if (!local and !std.mem.startsWith(u8, url, "https://")) return &.{};
+    for (repo_auth) |*auth| {
+        if (std.mem.startsWith(u8, url, auth.url) and url.len > auth.url.len and url[auth.url.len] == '/') {
+            return @as(*const [1]std.http.Header, &auth.header);
+        }
+    }
+    return &.{};
+}
+
 fn applySocketTimeouts(stream: Io.net.Stream) void {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return;
@@ -1479,14 +1530,22 @@ fn httpGetAllocWithClient(
     url: []const u8,
 ) !?[]u8 {
     _ = io;
+    return httpGet(gpa, client, url, 3);
+}
+
+fn httpGet(gpa: Allocator, client: *std.http.Client, url: []const u8, hops: u8) anyerror!?[]u8 {
     const uri = try std.Uri.parse(url);
+    const auth = authFor(url);
     var last_err: ?anyerror = null;
+    progress.downloading(url);
 
     var attempt: u8 = 0;
     while (attempt < 3) : (attempt += 1) {
         var req = client.request(.GET, uri, .{
-            .redirect_behavior = .init(3),
+            // With a login attached, redirects are followed by hand so it cannot go to another host.
+            .redirect_behavior = if (auth.len > 0) .unhandled else .init(3),
             .keep_alive = (attempt == 0),
+            .extra_headers = auth,
         }) catch |err| switch (err) {
             error.ConnectionRefused, error.NetworkUnreachable => return null,
             else => {
@@ -1519,6 +1578,24 @@ fn httpGetAllocWithClient(
             applySocketTimeouts(conn.stream_reader.stream);
         }
 
+        if (auth.len > 0 and response.head.status.class() == .redirect) {
+            const location = response.head.location orelse return null;
+            if (req.connection) |conn| conn.closing = true;
+            if (hops == 0) return error.TooManyHttpRedirects;
+            const next = if (std.mem.startsWith(u8, location, "/"))
+                try std.fmt.allocPrint(gpa, "{s}{s}", .{ url[0 .. std.mem.indexOfScalarPos(u8, url, std.mem.indexOf(u8, url, "//").? + 2, '/') orelse url.len], location })
+            else
+                try gpa.dupe(u8, location);
+            defer gpa.free(next);
+            return httpGet(gpa, client, next, hops - 1);
+        }
+        // A refused login is not a missing artifact: report it, and never remember it as absent.
+        if (response.head.status == .unauthorized or (response.head.status == .forbidden and authFor(url).len > 0)) {
+            if (req.connection) |conn| conn.closing = true;
+            progress.interrupt();
+            std.debug.print("eldrag: HTTP {d} for {s}: check this repository's credentials\n", .{ @backingInt(response.head.status), url });
+            return error.RepositoryUnauthorized;
+        }
         if (response.head.status != .ok) {
             if (req.connection) |conn| conn.closing = true;
             return null;
@@ -1539,15 +1616,17 @@ fn httpGetAllocWithClient(
         var body: Io.Writer.Allocating = .init(gpa);
         defer body.deinit();
 
-        _ = reader.streamRemaining(&body.writer) catch |err| {
-            if (req.connection) |conn| conn.closing = true;
-            if (err == error.ReadFailed) {
-                last_err = response.bodyErr() orelse err;
-            } else {
-                last_err = err;
-            }
-            continue;
+        // In pieces, so a large jar shows its bytes arriving.
+        const failed: ?anyerror = while (true) {
+            const n = reader.stream(&body.writer, .limited(256 * 1024)) catch |err| break if (err == error.EndOfStream) null else err;
+            progress.received(url, n, false);
         };
+        if (failed) |err| {
+            if (req.connection) |conn| conn.closing = true;
+            last_err = if (err == error.ReadFailed) response.bodyErr() orelse err else err;
+            continue;
+        }
+        progress.received(url, 0, true);
 
         return try gpa.dupe(u8, body.written());
     }

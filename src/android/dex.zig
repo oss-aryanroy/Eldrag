@@ -36,6 +36,8 @@ pub const R8Options = struct {
     android_resources_in: ?[]const u8 = null,
     android_resources_out: ?[]const u8 = null,
     pg_map_output: ?[]const u8 = null,
+    /// A human-readable ART profile, and where R8 writes it renamed to match its output.
+    art_profile: ?[2][]const u8 = null,
     thread_count: usize = 0,
     output_dex_dir: []const u8,
     scratch_dir: []const u8,
@@ -91,7 +93,8 @@ fn stageDexInputs(
             .input_dirs = class_dirs.items,
             .output_jar_path = out_jar,
         });
-        try jar_inputs.append(gpa, out_jar);
+        // First, so the app's own resources win over a dependency's in R8.
+        try jar_inputs.insert(gpa, 0, out_jar);
     }
 
     return .{ .jar_inputs = jar_inputs };
@@ -101,17 +104,17 @@ pub fn collectDexFiles(gpa: Allocator, io: Io, output_dex_dir: []const u8) ![][]
     const dex_rels = try fs_util.collectFilesSorted(gpa, io, output_dex_dir, ".dex");
     defer fs_util.freeStringList(gpa, dex_rels);
 
-    const dex_abs = try gpa.alloc([]u8, dex_rels.len);
-    var filled: usize = 0;
+    var dex_abs: std.ArrayList([]u8) = .empty;
     errdefer {
-        for (dex_abs[0..filled]) |p| gpa.free(p);
-        gpa.free(dex_abs);
+        for (dex_abs.items) |p| gpa.free(p);
+        dex_abs.deinit(gpa);
     }
-    for (dex_rels, 0..) |rel, i| {
-        dex_abs[i] = try fs_util.path.join(gpa, &.{ output_dex_dir, rel });
-        filled += 1;
+    for (dex_rels) |rel| {
+        // R8 writes Java resources here too; only the top level holds its DEX.
+        if (std.mem.indexOfScalar(u8, rel, '/') != null) continue;
+        try dex_abs.append(gpa, try fs_util.path.join(gpa, &.{ output_dex_dir, rel }));
     }
-    return dex_abs;
+    return dex_abs.toOwnedSlice(gpa);
 }
 
 pub fn compileToDex(
@@ -178,8 +181,6 @@ pub fn compileToDex(
             at_arg,
         },
         .cwd = .{ .path = opts.cwd },
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);
@@ -369,7 +370,6 @@ pub fn formatR8Argfile(
 
     try appendRawLineArg(&arg_buf, gpa, if (opts.debug) "--debug" else "--release");
     try appendRawLineArg(&arg_buf, gpa, "--dex");
-    try appendRawLineArg(&arg_buf, gpa, "--no-data-resources");
     if (opts.pg_compat) {
         try appendRawLineArg(&arg_buf, gpa, "--pg-compat");
     }
@@ -393,6 +393,12 @@ pub fn formatR8Argfile(
         defer gpa.free(tc_s);
         try appendRawLineArg(&arg_buf, gpa, "--thread-count");
         try appendRawLineArg(&arg_buf, gpa, tc_s);
+    }
+
+    if (opts.art_profile) |profile| {
+        try appendRawLineArg(&arg_buf, gpa, "--art-profile");
+        try appendRawLineArg(&arg_buf, gpa, profile[0]);
+        try appendRawLineArg(&arg_buf, gpa, profile[1]);
     }
 
     if (opts.pg_map_output) |map_p| {
@@ -502,8 +508,6 @@ pub fn shrinkAndCompileToDex(
             at_arg,
         },
         .cwd = .{ .path = opts.cwd },
-        .stdout_limit = .limited(8 * 1024 * 1024),
-        .stderr_limit = .limited(8 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);
@@ -596,7 +600,7 @@ test "extractJarProguardRules extracts META-INF/proguard rules and formatR8Argfi
     }, "/tmp/default.pro", &.{extracted[0]}, &.{jar_p});
     defer gpa.free(args_text);
 
-    try testing.expect(std.mem.indexOf(u8, args_text, "--release\n--dex\n--no-data-resources\n--pg-compat\n--no-minification\n") != null);
+    try testing.expect(std.mem.indexOf(u8, args_text, "--release\n--dex\n--pg-compat\n--no-minification\n") != null);
     try testing.expect(std.mem.indexOf(u8, args_text, "--thread-count\n4\n") != null);
     try testing.expect(std.mem.indexOf(u8, args_text, "--pg-map-output\n/tmp/mapping.txt\n") != null);
     try testing.expect(std.mem.indexOf(u8, args_text, "--android-resources\n/tmp/proto.ap_\n/tmp/shrunk.proto.ap_\n") != null);

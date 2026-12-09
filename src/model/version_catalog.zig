@@ -269,7 +269,7 @@ fn extractInlineField(inner: []const u8, key: []const u8) ?[]const u8 {
             while (i < inner.len and depth > 0) : (i += 1) {
                 if (inner[i] == '{') depth += 1 else if (inner[i] == '}') depth -= 1;
             }
-            const sub_inner = inner[sub_start .. if (i > 0) i - 1 else sub_start];
+            const sub_inner = inner[sub_start..if (i > 0) i - 1 else sub_start];
             if (std.mem.eql(u8, key, "version.ref") and std.mem.eql(u8, raw_k, "version")) {
                 if (extractInlineField(sub_inner, "ref")) |rv| return rv;
             }

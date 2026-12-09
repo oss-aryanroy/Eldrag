@@ -2,11 +2,13 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("fs_util.zig");
+const publish = @import("publish.zig");
 const hash = @import("hash.zig");
 const diagnostics = @import("diagnostics.zig");
 const metrics = @import("metrics.zig");
 const cas_mod = @import("cache/cas.zig");
 const fp = @import("cache/fingerprint.zig");
+const abi = @import("toolchain/abi.zig");
 const model = @import("model/build_model.zig");
 const resolver_mod = @import("deps/resolver.zig");
 const lockfile = @import("deps/lockfile.zig");
@@ -15,6 +17,8 @@ const scheduler = @import("engine/scheduler.zig");
 const iface = @import("toolchain/interface.zig");
 const java_tc = @import("toolchain/java.zig");
 const kotlin_tc = @import("toolchain/kotlin.zig");
+const ksp = @import("android/ksp.zig");
+const android_pipeline = @import("android/pipeline.zig");
 const jar_writer = @import("toolchain/jar_writer.zig");
 
 pub const PlanOptions = struct {
@@ -24,6 +28,7 @@ pub const PlanOptions = struct {
     conflict_strategy: resolver_mod.ConflictStrategy = .highest,
     local_m2_dir: ?[]const u8 = null,
     verbose: bool = false,
+    test_filters: []const []const u8 = &.{},
 };
 
 const TaskBinding = struct {
@@ -43,6 +48,8 @@ pub const ProjectRuntimeState = struct {
     test_compile_deps: ?resolver_mod.ResolveResult = null,
     test_runtime_deps: ?resolver_mod.ResolveResult = null,
     jar_sha256: ?[64]u8 = null,
+    /// What compile tasks downstream depend on.
+    abi_sha256: ?[64]u8 = null,
     deps_resolved: bool = false,
 
     pub fn deinit(self: *ProjectRuntimeState, gpa: Allocator) void {
@@ -202,6 +209,16 @@ pub const BuildPlan = struct {
             try graph.addDependency(t.build, t.assemble);
             try graph.addDependency(t.build, t.test_run);
 
+            if (proj.hasPlugin(.maven_publish) and !proj.isAndroid()) {
+                for ([_]struct { []const u8, dag.TaskKind, []const u8 }{
+                    .{ "publish", .publish, "Publishes the library to the repositories of publishing {}" },
+                    .{ "publishToMavenLocal", .publish_local, "Publishes the library to ~/.m2/repository" },
+                }) |task| {
+                    const tid = try AddHelper.add(&graph, &bindings, gpa, idx, p, task[0], task[1], task[2], null);
+                    try graph.addDependency(tid, t.jar);
+                }
+            }
+
             for (proj.custom_tasks.items, 0..) |ct, c_idx| {
                 const cid = try AddHelper.add(&graph, &bindings, gpa, idx, p, ct.name, .custom_exec, "Custom project task", c_idx);
                 for (ct.depends_on) |dep_name| {
@@ -329,6 +346,8 @@ pub const BuildPlan = struct {
             .test_run => self.execTestRun(proj, st, qname),
             .assemble, .build => .{ .status = .up_to_date },
             .clean => self.execClean(st),
+            .publish => self.execPublish(proj, st, false),
+            .publish_local => self.execPublish(proj, st, true),
             .custom_exec => self.execCustom(proj, st, qname, binding.custom_task_idx.?),
         };
     }
@@ -724,6 +743,103 @@ pub const BuildPlan = struct {
         return .{ .status = .executed, .action_key = ak };
     }
 
+    fn processorDeps(a: Allocator, proj: *const model.ProjectConfig, scope: model.DepScope) ![]const model.ExternalDep {
+        var out: std.ArrayList(model.ExternalDep) = .empty;
+        for (proj.dependencies.items) |d| {
+            if (d.scope == scope and d.target == .external) try out.append(a, d.target.external);
+        }
+        return out.items;
+    }
+
+    /// Jars for a tool classpath (annotation processors), kept off the compile classpath.
+    fn toolJars(self: *BuildPlan, a: Allocator, proj: *const model.ProjectConfig, deps: []const model.ExternalDep) ![]const []const u8 {
+        if (deps.len == 0) return &.{};
+        var res = resolver_mod.Resolver.init(self.gpa, self.io, self.cas, .{
+            .offline = self.options.offline,
+            .local_m2_dir = self.options.local_m2_dir,
+        });
+        defer res.deinit();
+        var out = try res.resolve(deps, proj.repositories.items);
+        defer out.deinit();
+        const jars = try a.alloc([]const u8, out.artifacts.len);
+        for (out.artifacts, jars) |art, *jar| jar.* = try a.dupe(u8, art.jar_path);
+        return jars;
+    }
+
+    /// KSP and kapt for a JVM module. Their Java output is listed in `java.list` for the javac task.
+    fn generateSources(
+        self: *BuildPlan,
+        a: Allocator,
+        proj: *const model.ProjectConfig,
+        gen_dir: []const u8,
+        classpath: []const []const u8,
+        ksp_deps: []const model.ExternalDep,
+        kapt_deps: []const model.ExternalDep,
+        kt: *std.ArrayList([]const u8),
+        java: *std.ArrayList([]const u8),
+    ) !?[]const u8 {
+        try fs_util.deleteTreeIfExists(self.io, gen_dir);
+        try fs_util.createDirPath(self.io, gen_dir);
+        const own_java = java.items.len;
+        const src_dirs = try a.dupe([]const u8, &.{
+            try fs_util.path.join(a, &.{ proj.dir, "src", "main", "kotlin" }),
+            try fs_util.path.join(a, &.{ proj.dir, "src", "main", "java" }),
+        });
+        if (ksp_deps.len > 0) {
+            var job: ksp.KspJob = .{
+                .module_name = proj.name,
+                .project_base_dir = proj.dir,
+                .kotlin_version = proj.kotlinVersion(),
+                .ksp_version = proj.android.ksp_version orelse ksp.kspVersionForKotlin(proj.kotlinVersion()),
+                .processor_deps = ksp_deps,
+                .src_dirs = src_dirs,
+                .ap_options = proj.android.ksp_args,
+            };
+            var res = try ksp.runKspJob(self.gpa, self.io, &job, .{
+                .java_path = self.toolchains.java.java_path,
+                .compile_classpath = classpath,
+                .storage_mode = .persistent_cas,
+                .cas = self.cas,
+                .local_m2_dir = self.options.local_m2_dir,
+                .scratch_dir = try fs_util.path.join(a, &.{ gen_dir, "ksp" }),
+                .deps_scratch_dir = try fs_util.path.join(a, &.{ gen_dir, "ksp-deps" }),
+                .offline = self.options.offline,
+                .extra_repos = proj.repositories.items,
+                .max_jobs = 0,
+            }, self.build_metrics);
+            defer res.deinit();
+            if (!res.success) return try a.dupe(u8, res.output);
+            for ([_][]const u8{ res.kotlin_out_dir, res.java_out_dir }) |dir| {
+                if (!fs_util.dirExists(self.io, dir)) continue;
+                const files = try fs_util.collectFilesSorted(self.gpa, self.io, dir, null);
+                defer fs_util.freeStringList(self.gpa, files);
+                for (files) |rel| {
+                    const path = try fs_util.path.join(a, &.{ dir, rel });
+                    if (std.mem.endsWith(u8, rel, ".kt")) try kt.append(a, path);
+                    if (std.mem.endsWith(u8, rel, ".java")) try java.append(a, path);
+                }
+            }
+        }
+        if (kapt_deps.len > 0) {
+            if (try android_pipeline.runKapt(a, self.gpa, self.io, self.toolchains, .{
+                .module_name = proj.name,
+                .plugin_jars = try kotlin_tc.resolvePluginJars(a, self.gpa, self.io, self.cas, .{
+                    .offline = self.options.offline,
+                    .local_m2_dir = self.options.local_m2_dir,
+                }, proj.repositories.items, &.{"kotlin-annotation-processing-embeddable"}, proj.kotlinVersion()),
+                .processors = try self.toolJars(a, proj, kapt_deps),
+                .classpath = classpath,
+                .jvm_target = proj.kotlin.jvm_target orelse "17",
+                .work_dir = try fs_util.path.join(a, &.{ gen_dir, "kapt" }),
+                .args = proj.android.ksp_args,
+                .cwd = proj.dir,
+            }, kt, java, self.build_metrics)) |err| return err;
+        }
+        const list = try std.mem.join(a, "\n", java.items[own_java..]);
+        try fs_util.writeFileAtomic(self.gpa, self.io, try fs_util.path.join(a, &.{ gen_dir, "java.list" }), list);
+        return null;
+    }
+
     fn execCompileKotlin(
         self: *BuildPlan,
         proj: *const model.ProjectConfig,
@@ -740,15 +856,20 @@ pub const BuildPlan = struct {
         const kt_rel = try fs_util.collectFilesSorted(self.gpa, self.io, kt_dir, ".kt");
         defer fs_util.freeStringList(self.gpa, kt_rel);
 
-        if (kt_rel.len == 0) {
-            try fs_util.deleteTreeIfExists(self.io, out_dir);
-            return .{ .status = .up_to_date };
-        }
-
         const java_dir = try fs_util.path.join(self.gpa, &.{ proj.dir, "src", sub_set, "java" });
         defer self.gpa.free(java_dir);
         const java_rel = try fs_util.collectFilesSorted(self.gpa, self.io, java_dir, ".java");
         defer fs_util.freeStringList(self.gpa, java_rel);
+
+        // The Kotlin plugin also compiles the Kotlin files that sit beside Java ones.
+        const beside_java = try fs_util.collectFilesSorted(self.gpa, self.io, java_dir, ".kt");
+        defer fs_util.freeStringList(self.gpa, beside_java);
+        const mixed_rel = if (proj.hasKotlin()) beside_java else beside_java[0..0];
+
+        if (kt_rel.len == 0 and mixed_rel.len == 0) {
+            try fs_util.deleteTreeIfExists(self.io, out_dir);
+            return .{ .status = .up_to_date };
+        }
 
         // Collect all inputs for action key
         var in_refs: std.ArrayList(fp.InputFileRef) = .empty;
@@ -760,10 +881,17 @@ pub const BuildPlan = struct {
             in_refs.deinit(self.gpa);
         }
 
-        var kt_abs = try self.gpa.alloc([]u8, kt_rel.len);
+        var kt_abs = try self.gpa.alloc([]u8, kt_rel.len + mixed_rel.len);
         defer {
             for (kt_abs) |p| self.gpa.free(p);
             self.gpa.free(kt_abs);
+        }
+        for (mixed_rel, kt_rel.len..) |rel, i| {
+            kt_abs[i] = try fs_util.resolvePath(self.gpa, java_dir, rel);
+            try in_refs.append(self.gpa, .{
+                .rel_path = try std.fmt.allocPrint(self.gpa, "java/{s}", .{rel}),
+                .abs_path = try self.gpa.dupe(u8, kt_abs[i]),
+            });
         }
         for (kt_rel, 0..) |rel, i| {
             kt_abs[i] = try fs_util.resolvePath(self.gpa, kt_dir, rel);
@@ -813,7 +941,7 @@ pub const BuildPlan = struct {
         for (up_indices) |uidx| {
             const ust = &self.project_states[uidx];
             try cp.append(self.gpa, ust.jar_path);
-            if (ust.jar_sha256) |jsha| try dep_hashes.append(self.gpa, jsha);
+            if (ust.abi_sha256) |jsha| try dep_hashes.append(self.gpa, jsha);
         }
 
         if (getBucketDeps(st, is_test, false)) |res| {
@@ -836,6 +964,20 @@ pub const BuildPlan = struct {
         if (jvm_tgt) |jt| try flag_list.append(self.gpa, jt);
         if (proj.kotlin.jvm_default) |jd| try flag_list.append(self.gpa, jd);
 
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const plugins = try kotlin_tc.compilerPlugins(a, proj);
+        for (plugins.artifacts) |name| try flag_list.append(self.gpa, name);
+        for (plugins.options) |o| try flag_list.append(self.gpa, o);
+        const ksp_deps = if (is_test) &.{} else try processorDeps(a, proj, .ksp);
+        const kapt_deps = if (is_test) &.{} else try processorDeps(a, proj, .kapt);
+        for (ksp_deps) |d| try flag_list.append(self.gpa, try std.fmt.allocPrint(a, "ksp:{s}:{s}:{s}", .{ d.group, d.artifact, d.version }));
+        for (kapt_deps) |d| try flag_list.append(self.gpa, try std.fmt.allocPrint(a, "kapt:{s}:{s}:{s}", .{ d.group, d.artifact, d.version }));
+        const gen_dir = try fs_util.path.join(a, &.{ st.build_dir, "generated", "processors" });
+        // Cached classes do not bring the generated Java back, so run the processors again if it is gone.
+        const must_generate = ksp_deps.len + kapt_deps.len > 0 and !fs_util.fileExists(self.io, try fs_util.path.join(a, &.{ gen_dir, "java.list" }));
+
         const ak = try fp.computeActionKey(self.gpa, self.stat_cache, .{
             .task_name = qname,
             .tool_version = self.toolchains.kotlin.version,
@@ -848,11 +990,11 @@ pub const BuildPlan = struct {
         const state_p = try self.taskStatePathAlloc(st, if (is_test) "compileTestKotlin" else "compileKotlin");
         defer self.gpa.free(state_p);
 
-        if (!self.options.rerun_tasks and try fp.isTaskUpToDate(self.gpa, self.io, self.stat_cache, state_p, &ak, out_dir)) {
+        if (!must_generate and !self.options.rerun_tasks and try fp.isTaskUpToDate(self.gpa, self.io, self.stat_cache, state_p, &ak, out_dir)) {
             return .{ .status = .up_to_date, .action_key = ak };
         }
 
-        if (!self.options.no_cache and !self.options.rerun_tasks) {
+        if (!must_generate and !self.options.no_cache and !self.options.rerun_tasks) {
             if (try self.cas.getAction(self.gpa, &ak)) |act_val| {
                 var act = act_val;
                 defer act.deinit(self.gpa);
@@ -878,10 +1020,25 @@ pub const BuildPlan = struct {
         else
             &.{};
 
+        var kt_all: std.ArrayList([]const u8) = .empty;
+        try kt_all.appendSlice(a, kt_abs);
+        var java_all: std.ArrayList([]const u8) = .empty;
+        try java_all.appendSlice(a, java_abs);
+        if (ksp_deps.len + kapt_deps.len > 0) {
+            if (try self.generateSources(a, proj, gen_dir, cp.items, ksp_deps, kapt_deps, &kt_all, &java_all)) |err| {
+                return .{ .status = .failed, .error_msg = try self.gpa.dupe(u8, err), .action_key = ak };
+            }
+        }
+
         const cres = try kotlin_tc.compileKotlin(self.gpa, self.io, &self.toolchains.java, &self.toolchains.kotlin, .{
             .module_name = mod_name,
-            .kt_sources = kt_abs,
-            .java_sources = java_abs,
+            .kt_sources = kt_all.items,
+            .java_sources = java_all.items,
+            .plugin_jars = try kotlin_tc.resolvePluginJars(a, self.gpa, self.io, self.cas, .{
+                .offline = self.options.offline,
+                .local_m2_dir = self.options.local_m2_dir,
+            }, proj.repositories.items, plugins.artifacts, proj.kotlinVersion()),
+            .plugin_options = plugins.options,
             .output_dir = out_dir,
             .argfile_path = argfile,
             .classpath = cp.items,
@@ -916,7 +1073,29 @@ pub const BuildPlan = struct {
         const java_rel = try fs_util.collectFilesSorted(self.gpa, self.io, java_dir, ".java");
         defer fs_util.freeStringList(self.gpa, java_rel);
 
-        if (java_rel.len == 0) {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // `src/<set>/groovy` may hold Java too.
+        var groovy: std.ArrayList([]const u8) = .empty;
+        if (proj.hasPlugin(.groovy)) {
+            const groovy_dir = try fs_util.path.join(a, &.{ proj.dir, "src", sub_set, "groovy" });
+            for ([_][]const u8{ ".groovy", ".java" }) |ext| {
+                const found = try fs_util.collectFilesSorted(self.gpa, self.io, groovy_dir, ext);
+                defer fs_util.freeStringList(self.gpa, found);
+                for (found) |rel| try groovy.append(a, try fs_util.resolvePath(a, groovy_dir, rel));
+            }
+        }
+        var generated: std.ArrayList([]const u8) = .empty;
+        if (!is_test) {
+            const list_path = try fs_util.path.join(a, &.{ st.build_dir, "generated", "processors", "java.list" });
+            if (fs_util.readFileAlloc(a, self.io, list_path, 4 * 1024 * 1024) catch null) |list| {
+                var it = std.mem.tokenizeScalar(u8, list, '\n');
+                while (it.next()) |path| try generated.append(a, path);
+            }
+        }
+
+        if (java_rel.len == 0 and generated.items.len == 0 and groovy.items.len == 0) {
             try fs_util.deleteTreeIfExists(self.io, out_dir);
             return .{ .status = .up_to_date };
         }
@@ -942,6 +1121,25 @@ pub const BuildPlan = struct {
                 .abs_path = try self.gpa.dupe(u8, java_abs[i]),
             });
         }
+
+        for (groovy.items) |path| {
+            try in_refs.append(self.gpa, .{
+                .rel_path = try std.fmt.allocPrint(self.gpa, "groovy/{s}", .{path[proj.dir.len..]}),
+                .abs_path = try self.gpa.dupe(u8, path),
+            });
+        }
+        for (generated.items) |path| {
+            try in_refs.append(self.gpa, .{
+                .rel_path = try std.fmt.allocPrint(self.gpa, "generated/{s}", .{fs_util.path.basename(path)}),
+                .abs_path = try self.gpa.dupe(u8, path),
+            });
+        }
+
+        // kapt already ran the processors when the module has Kotlin to run them from.
+        const kapt_ran = !is_test and generated.items.len > 0 and (try processorDeps(a, proj, .kapt)).len > 0;
+        var processor_deps: std.ArrayList(model.ExternalDep) = .empty;
+        try processor_deps.appendSlice(a, try processorDeps(a, proj, if (is_test) .test_annotation_processor else .annotation_processor));
+        if (!is_test and !kapt_ran) try processor_deps.appendSlice(a, try processorDeps(a, proj, .kapt));
 
         var cp: std.ArrayList([]const u8) = .empty;
         defer cp.deinit(self.gpa);
@@ -976,7 +1174,7 @@ pub const BuildPlan = struct {
         for (up_indices) |uidx| {
             const ust = &self.project_states[uidx];
             try cp.append(self.gpa, ust.jar_path);
-            if (ust.jar_sha256) |jsha| try dep_hashes.append(self.gpa, jsha);
+            if (ust.abi_sha256) |jsha| try dep_hashes.append(self.gpa, jsha);
         }
 
         if (getBucketDeps(st, is_test, false)) |res| {
@@ -1001,6 +1199,8 @@ pub const BuildPlan = struct {
             if (proj.java.source_compat) |sc| try flags.append(self.gpa, sc);
             if (proj.java.target_compat) |tc_v| try flags.append(self.gpa, tc_v);
         }
+        for (processor_deps.items) |d| try flags.append(self.gpa, try std.fmt.allocPrint(a, "apt:{s}:{s}:{s}", .{ d.group, d.artifact, d.version }));
+        for (proj.android.ksp_args) |kv| try flags.append(self.gpa, try std.fmt.allocPrint(a, "-A{s}={s}", .{ kv.key, kv.val }));
 
         const ak = try fp.computeActionKey(self.gpa, self.stat_cache, .{
             .task_name = qname,
@@ -1036,8 +1236,42 @@ pub const BuildPlan = struct {
         });
         defer self.gpa.free(argfile);
 
+        var sources: std.ArrayList([]const u8) = .empty;
+        try sources.appendSlice(a, java_abs);
+        try sources.appendSlice(a, generated.items);
+        const processor_jars = try self.toolJars(a, proj, processor_deps.items);
+
+        if (groovy.items.len > 0) {
+            // Joint compilation: the Java goes along, so each language can use the other.
+            // ponytail: annotation processors do not run for modules with Groovy sources.
+            if (processor_jars.len > 0) return self.failed("annotation processors with Groovy sources are not supported; use --use-gradle-bridge", .{});
+            try sources.appendSlice(a, groovy.items);
+            const has_groovy = if (getBucketDeps(st, is_test, false)) |res| for (res.artifacts) |art| {
+                if (std.mem.eql(u8, art.coord.group, "org.apache.groovy") or std.mem.eql(u8, art.coord.group, "org.codehaus.groovy")) break true;
+            } else false else false;
+            if (!has_groovy) return self.failed("{s} has Groovy sources but no org.apache.groovy:groovy dependency", .{proj.name});
+            try fs_util.createDirPath(self.io, out_dir);
+            const joined = try std.mem.join(a, ":", cp.items);
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(a, self.toolchains.java.java_path);
+            if (proj.java.release) |r| try argv.append(a, try std.fmt.allocPrint(a, "-Dgroovy.target.bytecode={d}", .{r}));
+            try argv.appendSlice(a, &.{ "-cp", joined, "org.codehaus.groovy.tools.FileSystemCompiler", "-j", "-classpath", joined, "-d", out_dir });
+            // groovyc has no `--release`; these are its javac pass-throughs.
+            if (proj.java.release) |r| try argv.appendSlice(a, &.{ try std.fmt.allocPrint(a, "-Jsource={d}", .{r}), try std.fmt.allocPrint(a, "-Jtarget={d}", .{r}) });
+            try argv.appendSlice(a, sources.items);
+            if (self.build_metrics) |m| m.recordProcessSpawn();
+            const run = try std.process.run(a, self.io, .{ .argv = argv.items, .cwd = .{ .path = proj.dir } });
+            if (!run.term.success()) return self.failed("groovyc failed:\n{s}{s}", .{ run.stdout, run.stderr });
+            try self.storeOutputsInCasAndState(qname, &ak, out_dir, state_p);
+            return .{ .status = .executed, .action_key = ak };
+        }
+
         const cres = try java_tc.compileJava(self.gpa, self.io, &self.toolchains.java, .{
-            .source_files = java_abs,
+            .source_files = sources.items,
+            .processor_path = processor_jars,
+            .generated_dir = if (processor_jars.len > 0) try fs_util.path.join(a, &.{ st.build_dir, "generated", "sources", "annotationProcessor", sub_set }) else null,
+            .no_processing = kapt_ran,
+            .processor_args = proj.android.ksp_args,
             .output_dir = out_dir,
             .argfile_path = argfile,
             .classpath = cp.items,
@@ -1105,7 +1339,7 @@ pub const BuildPlan = struct {
         defer self.gpa.free(state_p);
 
         if (!self.options.rerun_tasks and try fp.isTaskUpToDate(self.gpa, self.io, self.stat_cache, state_p, &ak, null)) {
-            st.jar_sha256 = try self.stat_cache.hashFile(st.jar_path);
+            try self.setJarHash(st, try self.stat_cache.hashFile(st.jar_path));
             return .{ .status = .up_to_date, .action_key = ak };
         }
 
@@ -1117,7 +1351,7 @@ pub const BuildPlan = struct {
                     const bp = try self.cas.blobPathAlloc(self.gpa, &act.outputs[0].sha256);
                     defer self.gpa.free(bp);
                     try fs_util.copyFileCreatingParents(self.io, bp, st.jar_path);
-                    st.jar_sha256 = act.outputs[0].sha256;
+                    try self.setJarHash(st, act.outputs[0].sha256);
                     const rec = [_]fp.OutputFileRecord{.{
                         .rel_path = st.jar_path,
                         .sha256 = act.outputs[0].sha256,
@@ -1136,7 +1370,7 @@ pub const BuildPlan = struct {
         });
 
         const put_res = try self.cas.putFile(st.jar_path, .artifact);
-        st.jar_sha256 = put_res.sha256;
+        try self.setJarHash(st, put_res.sha256);
 
         try self.cas.putAction(qname, &ak, &.{.{
             .rel_path = fs_util.path.basename(st.jar_path),
@@ -1150,6 +1384,80 @@ pub const BuildPlan = struct {
         }});
 
         return .{ .status = .executed, .action_key = ak };
+    }
+
+    /// Never up to date: the destination is outside the build, so nothing says what is there.
+    fn execPublish(self: *BuildPlan, proj: *const model.ProjectConfig, st: *ProjectRuntimeState, local_only: bool) !scheduler.TaskExecResult {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const repos: []const model.RepoSpec = if (local_only) &.{model.RepoSpec.mavenLocal()} else proj.publish.repositories.items;
+        if (repos.len == 0) return self.failed("publishing {{ repositories {{ }} }} names no repository; use publishToMavenLocal", .{});
+
+        var files: std.ArrayList(publish.File) = .empty;
+        try files.append(a, .{ .suffix = ".pom", .bytes = try publish.pomXml(a, self.io, self.ws, proj) });
+        try files.append(a, .{ .suffix = ".jar", .bytes = try fs_util.readFileAlloc(a, self.io, st.jar_path, 1 << 30) });
+        const libs = try fs_util.path.join(a, &.{ st.build_dir, "libs" });
+
+        var sources: std.ArrayList([]const u8) = .empty;
+        for ([_][]const u8{ "java", "kotlin", "resources" }) |kind| {
+            const dir = try fs_util.path.join(a, &.{ proj.dir, "src", "main", kind });
+            if (fs_util.dirExists(self.io, dir)) try sources.append(a, dir);
+        }
+        if (proj.java.sources_jar) {
+            const jar = try std.fmt.allocPrint(a, "{s}/{s}-sources.jar", .{ libs, proj.name });
+            try jar_writer.writeDeterministicJar(self.gpa, self.io, .{ .input_dirs = sources.items, .output_jar_path = jar });
+            try files.append(a, .{ .suffix = "-sources.jar", .bytes = try fs_util.readFileAlloc(a, self.io, jar, 1 << 30) });
+        }
+        if (proj.java.javadoc_jar) {
+            // Like Gradle, javadoc documents the Java sources only; a Kotlin library gets an empty jar.
+            const docs = try fs_util.path.join(a, &.{ st.build_dir, "docs", "javadoc" });
+            try fs_util.createDirPath(self.io, docs);
+            var java_files: std.ArrayList([]const u8) = .empty;
+            for (sources.items) |dir| {
+                const found = try fs_util.collectFilesSorted(self.gpa, self.io, dir, ".java");
+                defer fs_util.freeStringList(self.gpa, found);
+                for (found) |f| try java_files.append(a, try fs_util.resolvePath(a, dir, f));
+            }
+            if (java_files.items.len > 0) {
+                var cp: std.ArrayList([]const u8) = .empty;
+                const upstream = try self.collectUpstreamProjects(st.project_idx, false, false);
+                defer self.gpa.free(upstream);
+                for (upstream) |u| try cp.append(a, self.project_states[u].jar_path);
+                if (getBucketDeps(st, false, false)) |res| {
+                    for (res.artifacts) |art| try cp.append(a, art.jar_path);
+                }
+                const javadoc = try std.fmt.allocPrint(a, "{s}javadoc", .{self.toolchains.java.javac_path[0 .. self.toolchains.java.javac_path.len - "javac".len]});
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.appendSlice(a, &.{ javadoc, "-quiet", "-d", docs });
+                if (cp.items.len > 0) try argv.appendSlice(a, &.{ "-classpath", try std.mem.join(a, ":", cp.items) });
+                try argv.appendSlice(a, java_files.items);
+                const run = try std.process.run(a, self.io, .{ .argv = argv.items });
+                if (run.term != .exited or run.term.exited != 0) return self.failed("javadoc failed:\n{s}", .{run.stderr});
+            }
+            const jar = try std.fmt.allocPrint(a, "{s}/{s}-javadoc.jar", .{ libs, proj.name });
+            try jar_writer.writeDeterministicJar(self.gpa, self.io, .{ .input_dirs = &.{docs}, .output_jar_path = jar });
+            try files.append(a, .{ .suffix = "-javadoc.jar", .bytes = try fs_util.readFileAlloc(a, self.io, jar, 1 << 30) });
+        }
+
+        const coords = try publish.coordinates(a, self.io, self.ws, proj);
+        for (repos) |repo| {
+            const to = publish.destination(a, self.ws, proj, repo, self.options.local_m2_dir) catch |err| switch (err) {
+                error.UnreadableRepositoryUrl => return self.failed("a publishing repository's url is computed by the script; write it as a plain string", .{}),
+                else => return err,
+            };
+            if (to == .http and self.options.offline) return self.failed("cannot publish to {s} with --offline", .{repo.url});
+            publish.upload(a, self.io, to, coords, files.items) catch |err| switch (err) {
+                error.MissingPublicationGroup => return self.failed("set `group` before publishing {s}", .{proj.path}),
+                else => return err,
+            };
+        }
+        return .{ .status = .executed };
+    }
+
+    fn failed(self: *BuildPlan, comptime fmt: []const u8, args: anytype) !scheduler.TaskExecResult {
+        return .{ .status = .failed, .error_msg = try std.fmt.allocPrint(self.gpa, fmt, args) };
     }
 
     fn execInstallDist(
@@ -1330,8 +1638,6 @@ pub const BuildPlan = struct {
         if (@import("builtin").os.tag != .windows) {
             const ch_res = try std.process.run(self.gpa, self.io, .{
                 .argv = &.{ "chmod", "+x", sh_path },
-                .stdout_limit = .limited(64 * 1024),
-                .stderr_limit = .limited(64 * 1024),
             });
             self.gpa.free(ch_res.stdout);
             self.gpa.free(ch_res.stderr);
@@ -1386,6 +1692,18 @@ pub const BuildPlan = struct {
         try fp.saveTaskState(self.gpa, self.io, state_p, qname, &ak, out_recs.items);
 
         return .{ .status = .executed, .action_key = ak };
+    }
+
+    fn testFlags(a: Allocator, filters: []const []const u8, proj: *const model.ProjectConfig) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.append(a, if (proj.use_junit_platform) "junit5" else "default");
+        try out.appendSlice(a, filters);
+        try out.appendSlice(a, proj.java.test_jvm_args);
+        for ([_][]const model.KeyValPair{ proj.java.test_system_properties, proj.java.test_environment }) |pairs| {
+            try out.append(a, "|");
+            for (pairs) |kv| try out.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ kv.key, kv.val }));
+        }
+        return out.items;
     }
 
     fn execTestRun(
@@ -1472,10 +1790,13 @@ pub const BuildPlan = struct {
             if (self.toolchains.kotlin.stdlib_sha256) |ssha| try dep_hashes.append(self.gpa, ssha);
         }
 
+        var flag_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer flag_arena.deinit();
         const ak = try fp.computeActionKey(self.gpa, self.stat_cache, .{
             .task_name = qname,
             .tool_version = self.toolchains.java.version,
-            .flags = if (proj.use_junit_platform) &.{"junit5"} else &.{"default"},
+            // A changed filter or test setting must run the tests again.
+            .flags = try testFlags(flag_arena.allocator(), self.options.test_filters, proj),
             .script_hashes = &.{ proj.script_sha256, self.ws.settings_sha256 },
             .input_files = in_refs.items,
             .dep_hashes = dep_hashes.items,
@@ -1492,6 +1813,10 @@ pub const BuildPlan = struct {
             .test_class_dirs = test_dirs.items,
             .classpath = cp.items,
             .jvm_args = proj.java.test_jvm_args,
+            .system_properties = proj.java.test_system_properties,
+            .environment = proj.java.test_environment,
+            .filters = self.options.test_filters,
+            .work_dir = st.build_dir,
             .cwd = proj.dir,
             .runner = runner_kind,
         }, self.build_metrics);
@@ -1538,8 +1863,6 @@ pub const BuildPlan = struct {
         const res = try std.process.run(self.gpa, self.io, .{
             .argv = ct.argv,
             .cwd = .{ .path = proj.dir },
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(4 * 1024 * 1024),
         });
         defer {
             self.gpa.free(res.stdout);
@@ -1581,6 +1904,11 @@ pub const BuildPlan = struct {
         try fp.saveTaskState(self.gpa, self.io, state_path, qname, ak, state_outs);
     }
 
+    fn setJarHash(self: *@This(), st: *ProjectRuntimeState, sha: [64]u8) !void {
+        st.jar_sha256 = sha;
+        st.abi_sha256 = abi.hashJar(self.gpa, self.io, st.jar_path) catch sha;
+    }
+
     fn saveActOutputsToState(
         self: *BuildPlan,
         state_path: []const u8,
@@ -1601,6 +1929,8 @@ pub const BuildPlan = struct {
         self: *BuildPlan,
         project_selector: ?[]const u8,
         app_args: []const []const u8,
+        /// `.inherit` hands the app the terminal, so a server or a prompt works; `.capture` returns its output.
+        stdio: enum { inherit, capture },
     ) !struct { success: bool, stdout: []u8, stderr: []u8, exit_code: u8 } {
         const target_idx: usize = blk: {
             if (project_selector) |ps| {
@@ -1649,11 +1979,22 @@ pub const BuildPlan = struct {
         try argv.appendSlice(self.gpa, app_args);
 
         if (self.build_metrics) |m| m.recordProcessSpawn();
+        if (stdio == .inherit) {
+            var child = try std.process.spawn(self.io, .{ .argv = argv.items, .cwd = .{ .path = proj.dir } });
+            const term = try child.wait(self.io);
+            return .{
+                .success = term.success(),
+                .stdout = &.{},
+                .stderr = &.{},
+                .exit_code = switch (term) {
+                    .exited => |c| c,
+                    else => 1,
+                },
+            };
+        }
         const res = try std.process.run(self.gpa, self.io, .{
             .argv = argv.items,
             .cwd = .{ .path = proj.dir },
-            .stdout_limit = .limited(16 * 1024 * 1024),
-            .stderr_limit = .limited(16 * 1024 * 1024),
         });
 
         const code: u8 = switch (res.term) {
@@ -1806,7 +2147,7 @@ test "BuildPlan executes multi-module Java + Kotlin build, incremental no-op, an
         try testing.expect(sum.success);
         try testing.expect(sum.executed >= 3);
 
-        const run_res = try plan.runApplication(":app", &.{});
+        const run_res = try plan.runApplication(":app", &.{}, .capture);
         defer {
             gpa.free(run_res.stdout);
             gpa.free(run_res.stderr);

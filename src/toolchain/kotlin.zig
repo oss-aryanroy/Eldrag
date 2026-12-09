@@ -5,6 +5,70 @@ const fs_util = @import("../fs_util.zig");
 const metrics = @import("../metrics.zig");
 const iface = @import("interface.zig");
 const java_tc = @import("java.zig");
+const model = @import("../model/build_model.zig");
+const resolver_mod = @import("../deps/resolver.zig");
+const cas_mod = @import("../cache/cas.zig");
+
+pub const PluginSet = struct {
+    /// Artifacts under `org.jetbrains.kotlin`, published at the compiler's own version.
+    artifacts: []const []const u8 = &.{},
+    /// `-P` options.
+    options: []const []const u8 = &.{},
+};
+
+/// The compiler plugins a project's Gradle plugins stand for.
+pub fn compilerPlugins(a: Allocator, p: *const model.ProjectConfig) !PluginSet {
+    var artifacts: std.ArrayList([]const u8) = .empty;
+    var options: std.ArrayList([]const u8) = .empty;
+    if (p.hasPlugin(.kotlin_compose) or p.android.compose_enabled) try artifacts.append(a, "kotlin-compose-compiler-plugin-embeddable");
+    if (p.hasPlugin(.kotlin_serialization)) try artifacts.append(a, "kotlin-serialization-compiler-plugin-embeddable");
+    if (p.hasPlugin(.kotlin_parcelize)) try artifacts.append(a, "kotlin-parcelize-compiler");
+
+    const spring = p.hasPlugin(.kotlin_spring);
+    if (spring or p.hasPlugin(.kotlin_allopen)) {
+        try artifacts.append(a, "kotlin-allopen-compiler-plugin-embeddable");
+        if (spring) try options.append(a, "plugin:org.jetbrains.kotlin.allopen:preset=spring");
+        for (p.kotlin.all_open_annotations) |name| try options.append(a, try std.fmt.allocPrint(a, "plugin:org.jetbrains.kotlin.allopen:annotation={s}", .{name}));
+    }
+    const jpa = p.hasPlugin(.kotlin_jpa);
+    if (jpa or p.hasPlugin(.kotlin_noarg)) {
+        try artifacts.append(a, "kotlin-noarg-compiler-plugin-embeddable");
+        if (jpa) try options.append(a, "plugin:org.jetbrains.kotlin.noarg:preset=jpa");
+        for (p.kotlin.no_arg_annotations) |name| try options.append(a, try std.fmt.allocPrint(a, "plugin:org.jetbrains.kotlin.noarg:annotation={s}", .{name}));
+    }
+    return .{ .artifacts = artifacts.items, .options = options.items };
+}
+
+/// The plugin jars alone: whatever else they depend on is already on the compiler's own classpath.
+pub fn resolvePluginJars(
+    a: Allocator,
+    gpa: Allocator,
+    io: Io,
+    cas: ?*cas_mod.CacheStore,
+    resolver_options: resolver_mod.ResolveOptions,
+    repos: []const model.RepoSpec,
+    artifacts: []const []const u8,
+    version: []const u8,
+) ![]const []const u8 {
+    if (artifacts.len == 0) return &.{};
+    var client = resolver_mod.Resolver.init(gpa, io, cas, resolver_options);
+    defer client.deinit();
+    const deps = try a.alloc(model.ExternalDep, artifacts.len);
+    for (artifacts, deps) |name, *dep| dep.* = .{ .group = "org.jetbrains.kotlin", .artifact = name, .version = version };
+    var result = try client.resolve(deps, repos);
+    defer result.deinit();
+    const jars = try a.alloc([]const u8, artifacts.len);
+    next: for (artifacts, jars) |name, *jar| {
+        for (result.artifacts) |art| {
+            if (std.mem.eql(u8, art.coord.artifact, name)) {
+                jar.* = try a.dupe(u8, art.jar_path);
+                continue :next;
+            }
+        }
+        return error.CompilerPluginNotFound;
+    }
+    return jars;
+}
 
 pub const CompileKotlinOptions = struct {
     module_name: []const u8,
@@ -139,8 +203,6 @@ pub fn compileKotlin(
     const res = try std.process.run(gpa, io, .{
         .argv = argv.items,
         .cwd = .{ .path = opts.cwd },
-        .stdout_limit = .limited(8 * 1024 * 1024),
-        .stderr_limit = .limited(8 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);

@@ -21,6 +21,8 @@ pub const PackageApkOptions = struct {
     native_libs: []const NativeLibInput = &.{},
     assets_dirs: []const AssetsDirInput = &.{},
     resource_jars: []const []const u8 = &.{},
+    /// Directories of Java resources, taken before `resource_jars`.
+    resource_dirs: []const []const u8 = &.{},
     output_unsigned_apk_path: []const u8,
     compress_dex: bool = true,
     compress_assets: bool = true,
@@ -322,15 +324,7 @@ const ZipStreamWriter = struct {
                     var extracted: Io.Writer.Allocating = .init(self.gpa);
                     defer extracted.deinit();
                     try entry.extractTo(&reader, &extracted.writer);
-                    const gop = try services.getOrPut(fname);
-                    if (!gop.found_existing) {
-                        gop.key_ptr.* = try self.gpa.dupe(u8, fname);
-                        gop.value_ptr.* = .empty;
-                    }
-                    try gop.value_ptr.appendSlice(self.gpa, extracted.written());
-                    if (extracted.written().len > 0 and extracted.written()[extracted.written().len - 1] != '\n') {
-                        try gop.value_ptr.append(self.gpa, '\n');
-                    }
+                    try addService(self.gpa, services, fname, extracted.written());
                     continue;
                 }
             }
@@ -345,7 +339,7 @@ const ZipStreamWriter = struct {
             const data_pos = entry.file_offset + @sizeOf(std.zip.LocalFileHeader) + lf.filename_len + lf.extra_len;
             try reader.seekTo(data_pos);
 
-            const method_u16: u16 = @intFromEnum(entry.compression_method);
+            const method_u16: u16 = @backingInt(entry.compression_method);
             const align_req: u64 = if (method_u16 == 0)
                 (if (std.mem.endsWith(u8, fname, ".so")) 16384 else 4)
             else
@@ -364,6 +358,16 @@ const ZipStreamWriter = struct {
             _ = try reader.interface.streamExact64(&self.fw.interface, entry.compressed_size);
             self.offset += entry.compressed_size;
         }
+    }
+
+    fn addService(gpa: Allocator, services: *std.StringHashMap(std.ArrayList(u8)), name: []const u8, text: []const u8) !void {
+        const gop = try services.getOrPut(name);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try gpa.dupe(u8, name);
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.appendSlice(gpa, text);
+        if (text.len > 0 and text[text.len - 1] != '\n') try gop.value_ptr.append(gpa, '\n');
     }
 
     fn finish(self: *ZipStreamWriter) !void {
@@ -464,7 +468,27 @@ pub fn packageAlignedApk(
         }
     }
 
-    // 5. Stream non-.class Java runtime resources from JAR dependencies
+    // 5. Java resources: this project's directories first, then JAR dependencies
+    for (opts.resource_dirs) |dir| {
+        const rels = try fs_util.collectFilesSorted(gpa, io, dir, null);
+        defer fs_util.freeStringList(gpa, rels);
+        for (rels) |rel| {
+            // Hidden files and class output that is not a resource.
+            if (std.mem.startsWith(u8, fs_util.path.basename(rel), ".") or shouldSkipJarEntry(rel)) continue;
+            if (std.mem.indexOfScalar(u8, rel, '/') == null and std.mem.endsWith(u8, rel, ".dex")) continue;
+            const src = try fs_util.path.join(gpa, &.{ dir, rel });
+            defer gpa.free(src);
+            if (std.mem.startsWith(u8, rel, "META-INF/services/")) {
+                const text = try fs_util.readFileAlloc(gpa, io, src, 4 * 1024 * 1024);
+                defer gpa.free(text);
+                try ZipStreamWriter.addService(gpa, &services, rel, text);
+                continue;
+            }
+            var arc_buf: [std.fs.max_path_bytes + 5]u8 = undefined;
+            const arc = try entryName(&arc_buf, if (opts.bundle_module) .module_root else .apk, rel);
+            try zw.writeDeflatedOrStoredFile(arc, src, 4, opts.release_compression);
+        }
+    }
     for (opts.resource_jars) |jar_p| {
         try zw.copyRawEntriesFromZip(jar_p, true, if (opts.bundle_module) .module_root else .apk, &services);
     }
@@ -547,8 +571,6 @@ pub fn signApk(
                 "-dname",
                 "CN=Android Debug,O=Android,C=US",
             },
-            .stdout_limit = .limited(256 * 1024),
-            .stderr_limit = .limited(256 * 1024),
         });
         defer {
             gpa.free(kgen.stdout);
@@ -599,8 +621,6 @@ pub fn signApk(
             opts.unsigned_apk_path,
         },
         .environ_map = opts.environ_map,
-        .stdout_limit = .limited(2 * 1024 * 1024),
-        .stderr_limit = .limited(2 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);
@@ -625,11 +645,13 @@ fn isAlreadyCompressedAsset(archive_path: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return false;
     const ext = base[dot..];
     const exts = [_][]const u8{
-        ".png", ".jpg", ".jpeg", ".webp", ".gif",
-        ".mp3", ".mp4",  ".m4a",  ".aac",  ".ogg",
-        ".flac", ".wav", ".zip",  ".gz",   ".xz",
-        ".zst", ".br",   ".woff2", ".pdf", ".tflite",
-        ".apk", ".so",   ".jar",
+        ".png",  ".jpg", ".jpeg",  ".webp", ".gif",
+        ".mp3",  ".mp4", ".m4a",   ".aac",  ".ogg",
+        ".flac", ".wav", ".zip",   ".gz",   ".xz",
+        ".zst",  ".br",  ".woff2", ".pdf",  ".tflite",
+        ".apk",  ".so",  ".jar",
+        // ProfileInstaller opens these by file descriptor, so they must be stored.
+          ".prof", ".profm",
     };
     for (exts) |e| {
         if (std.ascii.eqlIgnoreCase(ext, e)) return true;
@@ -739,8 +761,6 @@ test "packageAlignedApk writes 4-byte aligned dex/arsc and 16 KiB aligned .so ve
     if (fs_util.fileExists(io, za)) {
         const res = try std.process.run(gpa, io, .{
             .argv = &.{ za, "-c", "-P", "16", "-v", "4", out_apk },
-            .stdout_limit = .limited(256 * 1024),
-            .stderr_limit = .limited(256 * 1024),
         });
         defer {
             gpa.free(res.stdout);
@@ -852,8 +872,6 @@ test "packageAlignedApk DEFLATE-compresses dex and compressible assets while kee
     if (fs_util.fileExists(io, za)) {
         const res = try std.process.run(gpa, io, .{
             .argv = &.{ za, "-c", "-P", "16", "-v", "4", out_apk },
-            .stdout_limit = .limited(256 * 1024),
-            .stderr_limit = .limited(256 * 1024),
         });
         defer {
             gpa.free(res.stdout);
@@ -919,4 +937,38 @@ test "bundle module layout moves manifest, dex and java resources where bundleto
     try t.expectEqualStrings("AndroidManifest.xml", try entryName(&buf, .apk, "AndroidManifest.xml"));
     try t.expectEqualStrings("-storepass:env", passArg("-storepass", "env:KS")[0]);
     try t.expectEqualStrings("android", passArg("-keypass", "pass:android")[1]);
+}
+
+test "resource directories are packaged and their service files merged" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const one = try fs_util.path.join(a, &.{ base, "one" });
+    const two = try fs_util.path.join(a, &.{ base, "two" });
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ one, "META-INF", "services", "p.Api" }), "p.One");
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ two, "META-INF", "services", "p.Api" }), "p.Two\n");
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ two, "config.properties" }), "k=v\n");
+
+    // An empty zip stands in for aapt2's output.
+    const ap = try fs_util.path.join(a, &.{ base, "resources.ap_" });
+    try fs_util.writeFileAtomic(gpa, io, ap, "PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    const out = try fs_util.path.join(a, &.{ base, "out.apk" });
+    try packageAlignedApk(gpa, io, .{
+        .ap_path = ap,
+        .dex_files = &.{},
+        .resource_dirs = &.{ one, two },
+        .compress_assets = false,
+        .output_unsigned_apk_path = out,
+    });
+
+    const apk = try fs_util.readFileAlloc(a, io, out, 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, apk, "p.One\np.Two\n") != null);
+    try testing.expect(std.mem.indexOf(u8, apk, "config.properties") != null);
 }

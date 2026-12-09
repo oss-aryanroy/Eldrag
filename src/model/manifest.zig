@@ -116,6 +116,7 @@ pub fn loadWorkspace(
         defer gpa.free(raw);
         ws.settings_sha256 = hash.sha256Bytes(raw);
         settings_model = try gradle_parser.parseSettings(a, raw, sp, diags);
+        ws.remote_cache = settings_model.remote_cache;
         ws.root_name = settings_model.root_name;
     }
 
@@ -144,6 +145,20 @@ pub fn loadWorkspace(
     while (ext_it.next()) |kv| {
         try ws.ext_vars.put(kv.key_ptr.*, kv.value_ptr.*);
     }
+
+    // Versions the root script declares for its modules.
+    var root_kotlin = root_parsed.project_patch.kotlin.version;
+    if (root_kotlin == null) {
+        if (root_build_path) |bp| {
+            const raw = try fs_util.readFileAlloc(gpa, io, bp, 16 * 1024 * 1024);
+            defer gpa.free(raw);
+            if (classpathKotlinVersion(raw)) |v| root_kotlin = try a.dupe(u8, v);
+        }
+    }
+    if (root_kotlin) |v| {
+        if (!ws.ext_vars.contains("kotlinVersion")) try ws.ext_vars.put("kotlinVersion", v);
+    }
+    if (root_parsed.project_patch.android.ksp_version) |v| try ws.ext_vars.put("eldrag.kspVersion", v);
 
     const release_store_prop = try readReleaseKeystoreProp(gpa, io, abs_root);
     defer if (release_store_prop) |rsp| gpa.free(rsp);
@@ -255,7 +270,50 @@ pub fn loadWorkspace(
         try ws.projects.append(a, proj);
     }
 
+    resolveProjectAccessors(&ws, settings_model.subprojects.items);
     return ws;
+}
+
+/// The pre-`plugins {}` spelling: `classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21"`.
+fn classpathKotlinVersion(raw: []const u8) ?[]const u8 {
+    const marker = "org.jetbrains.kotlin:kotlin-gradle-plugin:";
+    const at = (std.mem.indexOf(u8, raw, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfAnyPos(u8, raw, at, "\"'") orelse return null;
+    const v = raw[at..end];
+    return if (v.len == 0 or v[0] == '$') null else v;
+}
+
+test "type-safe project accessors match project paths" {
+    try std.testing.expect(accessorMatches(":core:data-store", "core.dataStore"));
+    try std.testing.expect(accessorMatches(":model", "model"));
+    try std.testing.expect(!accessorMatches(":core:data", "core"));
+    try std.testing.expect(!accessorMatches(":core", "core.data"));
+}
+
+test "root script Kotlin and KSP versions reach modules" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    const files = [_][2][]const u8{
+        .{ "settings.gradle.kts", "include(\":app\")\n" },
+        .{ "build.gradle.kts", "plugins {\n  id(\"org.jetbrains.kotlin.android\") version \"2.0.21\" apply false\n  id(\"com.google.devtools.ksp\") version \"2.0.21-1.0.28\" apply false\n}\n" },
+        .{ "app/build.gradle.kts", "plugins {\n  id(\"com.android.application\")\n  id(\"org.jetbrains.kotlin.android\")\n  id(\"com.google.devtools.ksp\")\n}\n" },
+    };
+    for (files) |f| {
+        const path = try fs_util.path.join(testing.allocator, &.{ base, f[0] });
+        defer testing.allocator.free(path);
+        try fs_util.writeFileAtomic(testing.allocator, testing.io, path, f[1]);
+    }
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    var ws = try loadWorkspace(testing.allocator, testing.io, base, &diags);
+    defer ws.deinit();
+    const app = &ws.projects.items[ws.projects.items.len - 1];
+    try testing.expectEqualStrings("2.0.21", app.kotlinVersion());
+    try testing.expectEqualStrings("2.0.21-1.0.28", app.android.ksp_version.?);
+    try testing.expectEqualStrings("1.9.24", classpathKotlinVersion("classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24'").?);
 }
 
 fn resolveExtRef(ws: *const model.WorkspaceConfig, raw_opt: ?[]const u8) ?[]const u8 {
@@ -292,6 +350,9 @@ fn resolveAndroidMetadata(
         }
     }
     if (proj.android.ksp_version == null and proj.hasPlugin(.ksp)) {
+        proj.android.ksp_version = ws.ext_vars.get("eldrag.kspVersion");
+    }
+    if (proj.android.ksp_version == null and proj.hasPlugin(.ksp)) {
         if (catalog) |cat| {
             if (cat.versions.get("ksp")) |kv| proj.android.ksp_version = kv;
         }
@@ -323,7 +384,50 @@ fn readReleaseKeystoreProp(gpa: Allocator, io: Io, android_root: []const u8) !?[
     return null;
 }
 
+/// `projects.core.dataStore` -> `:core:data-store`.
+fn resolveProjectAccessors(ws: *model.WorkspaceConfig, subprojects: []const model.SubprojectDecl) void {
+    for (ws.projects.items) |*proj| {
+        for (proj.dependencies.items) |*dep| {
+            if (dep.target != .project or !std.mem.startsWith(u8, dep.target.project, "projects.")) continue;
+            const wanted = dep.target.project["projects.".len..];
+            for (subprojects) |sp| {
+                if (accessorMatches(sp.gradle_path, wanted)) dep.target = .{ .project = sp.gradle_path };
+            }
+        }
+    }
+}
+
+fn accessorMatches(gradle_path: []const u8, accessor: []const u8) bool {
+    var i: usize = 0;
+    for (std.mem.trim(u8, gradle_path, ":")) |c| {
+        if (c == '-' or c == '_') continue;
+        if (i >= accessor.len) return false;
+        const want: u8 = if (c == ':') '.' else std.ascii.toLower(c);
+        if (std.ascii.toLower(accessor[i]) != want) return false;
+        i += 1;
+    }
+    return i == accessor.len;
+}
+
 fn finalizeProjectDefaults(a: Allocator, proj: *model.ProjectConfig) !void {
+    for (proj.dependencies.items) |*dep| {
+        if (dep.target != .external) continue;
+        const ext = &dep.target.external;
+        if (ext.version.len == 0 and std.mem.eql(u8, ext.group, "org.jetbrains.kotlin")) ext.version = proj.kotlinVersion();
+    }
+    // What these Gradle plugins add to a build without being asked.
+    if (proj.hasPlugin(.kotlin_parcelize)) {
+        try proj.dependencies.append(a, .{ .scope = .implementation, .target = .{ .external = .{
+            .group = "org.jetbrains.kotlin",
+            .artifact = "kotlin-parcelize-runtime",
+            .version = proj.kotlinVersion(),
+        } } });
+    }
+    if (proj.hasPlugin(.hilt)) {
+        proj.android.ksp_args = try std.mem.concat(a, model.KeyValPair, &.{ proj.android.ksp_args, &.{
+            .{ .key = "dagger.hilt.android.internal.disableAndroidSuperclassValidation", .val = "true" },
+        } });
+    }
     if (proj.plugins.items.len == 0) {
         try proj.addPlugin(a, .{ .kind = .java, .id = "java" });
     }

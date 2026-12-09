@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("../fs_util.zig");
 const hash = @import("../hash.zig");
+const resolver = @import("../deps/resolver.zig");
 const metrics = @import("../metrics.zig");
 const index = @import("index.zig");
 
@@ -35,6 +36,20 @@ const JsonCoordRef = struct {
     size: u64,
     source_url: []const u8,
 };
+
+fn isSha(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| if (!std.ascii.isHex(c) or std.ascii.isUpper(c)) return false;
+    return true;
+}
+
+/// A relative path that cannot leave the folder it is joined to.
+fn isInside(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
 
 pub const ActionOutput = struct {
     rel_path: []const u8,
@@ -105,6 +120,50 @@ pub const CacheStore = struct {
     idx: CacheIndex,
     pinned: std.StringHashMap(void),
     build_metrics: ?*metrics.BuildMetrics = null,
+    /// A second place to look for finished actions: plain HTTP GET and PUT of `<url>/<sha256>`.
+    remote: ?Remote = null,
+    remote_down: std.atomic.Value(bool) = .init(false),
+
+    pub const Remote = struct { url: []const u8, push: bool };
+
+    /// Any failure turns the remote off for the rest of the build; it never fails one.
+    fn dropRemote(self: *CacheStore, err: anyerror) void {
+        if (!self.remote_down.swap(true, .monotonic)) std.log.warn("remote cache: {s}; not using it for the rest of this build", .{@errorName(err)});
+    }
+
+    fn fetchRemote(self: *CacheStore, remote: Remote, key: *const [64]u8, act_path: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const raw = (try resolver.httpFetch(a, self.io, try std.fmt.allocPrint(a, "{s}/{s}", .{ remote.url, key }))) orelse return;
+        const record = std.json.parseFromSliceLeaky(JsonAction, a, raw, .{ .ignore_unknown_fields = true }) catch return;
+        if (!std.mem.eql(u8, record.action_key, key)) return;
+        // Someone else wrote this record: its paths must stay inside the output folder.
+        for (record.outputs) |o| {
+            if (!isSha(o.sha256) or !isInside(o.rel_path)) return;
+        }
+        for (record.outputs) |o| {
+            if (self.hasValidBlob(o.sha256)) continue;
+            const bytes = (try resolver.httpFetch(a, self.io, try std.fmt.allocPrint(a, "{s}/{s}", .{ remote.url, o.sha256 }))) orelse return;
+            const stored = try self.putBytes(bytes, .artifact);
+            if (!std.mem.eql(u8, &stored.sha256, o.sha256)) return;
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try fs_util.writeFileAtomic(self.gpa, self.io, act_path, raw);
+    }
+
+    fn pushRemote(self: *CacheStore, remote: Remote, key: *const [64]u8, record: []const u8, outputs: []const ActionOutput) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for (outputs) |o| {
+            const bytes = try self.readBlobAlloc(a, &o.sha256, 1 << 30);
+            try resolver.httpPut(a, self.io, try std.fmt.allocPrint(a, "{s}/{s}", .{ remote.url, o.sha256 }), bytes);
+        }
+        // Last, so a reader never sees a record whose outputs are missing.
+        try resolver.httpPut(a, self.io, try std.fmt.allocPrint(a, "{s}/{s}", .{ remote.url, key }), record);
+    }
 
     pub fn init(gpa: Allocator, io: Io, root_dir: []const u8, max_bytes: ?u64) !CacheStore {
         try fs_util.createDirPath(io, root_dir);
@@ -423,14 +482,25 @@ pub const CacheStore = struct {
         const json_bytes = try std.json.Stringify.valueAlloc(self.gpa, payload, .{ .whitespace = .indent_2 });
         defer self.gpa.free(json_bytes);
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        try fs_util.writeFileAtomic(self.gpa, self.io, act_path, json_bytes);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try fs_util.writeFileAtomic(self.gpa, self.io, act_path, json_bytes);
+        }
+        if (self.remote) |remote| {
+            if (remote.push and !self.remote_down.load(.monotonic)) self.pushRemote(remote, action_key_hex, json_bytes, outputs) catch |err| self.dropRemote(err);
+        }
     }
 
     pub fn getAction(self: *CacheStore, gpa: Allocator, action_key_hex: *const [64]u8) !?ActionRecord {
         const act_path = try self.actionPathAlloc(gpa, action_key_hex);
         defer gpa.free(act_path);
+
+        if (self.remote) |remote| {
+            if (!self.remote_down.load(.monotonic) and !fs_util.fileExists(self.io, act_path)) {
+                self.fetchRemote(remote, action_key_hex, act_path) catch |err| self.dropRemote(err);
+            }
+        }
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -932,4 +1002,9 @@ test "CacheStore verify detects corruption and repairs index" {
     try testing.expectEqual(@as(usize, 1), rep2.corrupted_blobs);
     try testing.expect(rep2.repaired_entries >= 1);
     try testing.expect(!cas.hasValidBlob(&r.sha256));
+}
+
+test "a remote record cannot write outside its output folder" {
+    try std.testing.expect(isInside("classes/a/B.class"));
+    for ([_][]const u8{ "", "/etc/passwd", "../x", "a/../../x", "a\\b" }) |bad| try std.testing.expect(!isInside(bad));
 }

@@ -19,6 +19,8 @@ pub const TaskKind = enum {
     build,
     clean,
     custom_exec,
+    publish,
+    publish_local,
 };
 
 pub const TaskNode = struct {

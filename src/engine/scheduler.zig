@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const metrics = @import("../metrics.zig");
+const progress = @import("../progress.zig");
 const dag = @import("dag.zig");
 
 pub const TaskExecResult = struct {
@@ -141,6 +142,7 @@ const SharedState = struct {
             self.mutex.unlock(self.io);
 
             const tid = next_tid orelse return;
+            progress.started(self.graph.nodes.items[tid].qualified_name);
             const t0 = Io.Clock.awake.now(self.io);
             const res = self.runner_fn(self.runner_ctx, tid);
             const dur_ms = t0.untilNow(self.io, .awake).toMilliseconds();

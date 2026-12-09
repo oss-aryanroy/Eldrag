@@ -3,6 +3,7 @@ pub const ephemeral = @import("ephemeral.zig");
 pub const hash = @import("hash.zig");
 pub const diagnostics = @import("diagnostics.zig");
 pub const metrics = @import("metrics.zig");
+pub const progress = @import("progress.zig");
 
 pub const cache = struct {
     pub const index = @import("cache/index.zig");
@@ -32,6 +33,7 @@ pub const engine = struct {
 
 pub const toolchain = struct {
     pub const jar_writer = @import("toolchain/jar_writer.zig");
+    pub const abi = @import("toolchain/abi.zig");
     pub const interface = @import("toolchain/interface.zig");
     pub const java = @import("toolchain/java.zig");
     pub const kotlin = @import("toolchain/kotlin.zig");
@@ -42,6 +44,15 @@ pub const android = struct {
     pub const sdk = @import("android/sdk.zig");
     pub const aar = @import("android/aar.zig");
     pub const signing = @import("android/signing.zig");
+    pub const variant = @import("android/variant.zig");
+    pub const codegen = @import("android/codegen.zig");
+    pub const apt = @import("android/apt.zig");
+    pub const hilt = @import("android/hilt.zig");
+    pub const mockable = @import("android/mockable.zig");
+    pub const baseline = @import("android/baseline.zig");
+    pub const databinding = @import("android/databinding.zig");
+    pub const device_test = @import("android/device_test.zig");
+    pub const lint = @import("android/lint.zig");
     pub const task_cache = @import("android/task_cache.zig");
     pub const manifest_merger = @import("android/manifest_merger.zig");
     pub const resources = @import("android/resources.zig");
@@ -55,6 +66,7 @@ pub const android = struct {
 };
 
 pub const build_planner = @import("build_planner.zig");
+pub const publish = @import("publish.zig");
 
 test {
     _ = fs_util;
@@ -62,6 +74,7 @@ test {
     _ = hash;
     _ = diagnostics;
     _ = metrics;
+    _ = progress;
     _ = cache.index;
     _ = cache.cas;
     _ = cache.fingerprint;
@@ -77,6 +90,7 @@ test {
     _ = engine.dag;
     _ = engine.scheduler;
     _ = toolchain.jar_writer;
+    _ = toolchain.abi;
     _ = toolchain.interface;
     _ = toolchain.java;
     _ = toolchain.kotlin;
@@ -84,6 +98,15 @@ test {
     _ = android.sdk;
     _ = android.aar;
     _ = android.signing;
+    _ = android.variant;
+    _ = android.codegen;
+    _ = android.apt;
+    _ = android.hilt;
+    _ = android.mockable;
+    _ = android.baseline;
+    _ = android.databinding;
+    _ = android.device_test;
+    _ = android.lint;
     _ = android.task_cache;
     _ = android.manifest_merger;
     _ = android.resources;
@@ -95,4 +118,5 @@ test {
     _ = android.apk_packager;
     _ = android.pipeline;
     _ = build_planner;
+    _ = publish;
 }

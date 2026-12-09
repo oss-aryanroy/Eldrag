@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const fs_util = @import("../fs_util.zig");
 const metrics = @import("../metrics.zig");
 const iface = @import("interface.zig");
+const model = @import("../model/build_model.zig");
 
 pub const CompileJavaOptions = struct {
     source_files: []const []const u8,
@@ -13,6 +14,11 @@ pub const CompileJavaOptions = struct {
     release: ?u16 = null,
     source_compat: ?[]const u8 = null,
     target_compat: ?[]const u8 = null,
+    /// `annotationProcessor` jars; what they generate lands in `generated_dir`.
+    processor_path: []const []const u8 = &.{},
+    generated_dir: ?[]const u8 = null,
+    no_processing: bool = false,
+    processor_args: []const model.KeyValPair = &.{},
     cwd: []const u8,
 };
 
@@ -64,6 +70,25 @@ pub fn compileJava(
         try appendQuotedArg(&arg_buf, gpa, cp);
     }
 
+    if (opts.no_processing) {
+        try appendQuotedArg(&arg_buf, gpa, "-proc:none");
+    } else if (opts.processor_path.len > 0) {
+        const pp = try std.mem.join(gpa, ":", opts.processor_path);
+        defer gpa.free(pp);
+        try appendQuotedArg(&arg_buf, gpa, "-processorpath");
+        try appendQuotedArg(&arg_buf, gpa, pp);
+    }
+    for (opts.processor_args) |kv| {
+        const flag = try std.fmt.allocPrint(gpa, "-A{s}={s}", .{ kv.key, kv.val });
+        defer gpa.free(flag);
+        try appendQuotedArg(&arg_buf, gpa, flag);
+    }
+    if (opts.generated_dir) |gd| {
+        try fs_util.createDirPath(io, gd);
+        try appendQuotedArg(&arg_buf, gpa, "-s");
+        try appendQuotedArg(&arg_buf, gpa, gd);
+    }
+
     for (opts.source_files) |sf| {
         try appendQuotedArg(&arg_buf, gpa, sf);
     }
@@ -76,8 +101,6 @@ pub fn compileJava(
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ tc.javac_path, at_arg },
         .cwd = .{ .path = opts.cwd },
-        .stdout_limit = .limited(4 * 1024 * 1024),
-        .stderr_limit = .limited(4 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);
@@ -104,7 +127,85 @@ pub const RunTestsOptions = struct {
     jvm_args: []const []const u8 = &.{},
     cwd: []const u8,
     runner: TestRunnerKind = .auto,
+    system_properties: []const model.KeyValPair = &.{},
+    environment: []const model.KeyValPair = &.{},
+    /// `--tests` patterns; empty runs everything.
+    filters: []const []const u8 = &.{},
+    /// Where the runner for single JUnit 4 methods is written.
+    work_dir: []const u8 = "",
 };
+
+/// `*` matches any run of characters.
+fn glob(pattern: []const u8, text: []const u8) bool {
+    if (pattern.len == 0) return text.len == 0;
+    if (pattern[0] == '*') return glob(pattern[1..], text) or (text.len > 0 and glob(pattern, text[1..]));
+    return text.len > 0 and pattern[0] == text[0] and glob(pattern[1..], text[1..]);
+}
+
+fn matchesClass(pattern: []const u8, fqcn: []const u8) bool {
+    const simple = fqcn[if (std.mem.lastIndexOfScalar(u8, fqcn, '.')) |dot| dot + 1 else 0..];
+    return glob(pattern, fqcn) or glob(pattern, simple);
+}
+
+/// Gradle's `--tests`: a class by simple or full name, or either followed by `.method`.
+/// Appends `Class`, or one `Class#method` per method asked for.
+fn select(a: Allocator, filters: []const []const u8, fqcn: []const u8, out: *std.ArrayList([]const u8)) !void {
+    if (filters.len == 0) return out.append(a, fqcn);
+    for (filters) |f| {
+        if (matchesClass(f, fqcn)) return out.append(a, fqcn);
+    }
+    const first = out.items.len;
+    for (filters) |f| {
+        const dot = std.mem.lastIndexOfScalar(u8, f, '.') orelse continue;
+        if (!matchesClass(f[0..dot], fqcn)) continue;
+        const method = f[dot + 1 ..];
+        // ponytail: a wildcard in the method runs the whole class.
+        if (std.mem.indexOfScalar(u8, method, '*') != null) {
+            out.shrinkRetainingCapacity(first);
+            return out.append(a, fqcn);
+        }
+        try out.append(a, try std.fmt.allocPrint(a, "{s}#{s}", .{ fqcn, method }));
+    }
+}
+
+const junit4_methods =
+    \\import org.junit.runner.JUnitCore;
+    \\import org.junit.runner.Request;
+    \\public class EldragRun {
+    \\    public static void main(String[] args) throws Exception {
+    \\        boolean ok = true;
+    \\        for (String arg : args) {
+    \\            int at = arg.indexOf('#');
+    \\            Class<?> type = Class.forName(at < 0 ? arg : arg.substring(0, at));
+    \\            var result = new JUnitCore().run(at < 0 ? Request.aClass(type) : Request.method(type, arg.substring(at + 1)));
+    \\            for (var failure : result.getFailures()) System.out.println(failure + "\n" + failure.getTrace());
+    \\            System.out.println(arg + ": " + result.getRunCount() + " run, " + result.getFailureCount() + " failed");
+    \\            ok &= result.wasSuccessful();
+    \\        }
+    \\        System.exit(ok ? 0 : 1);
+    \\    }
+    \\}
+    \\
+;
+
+test "--tests patterns pick classes and methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{}, "a.b.FooTest" },
+        .{ &.{"FooTest"}, "a.b.FooTest" },
+        .{ &.{"a.*"}, "a.b.FooTest" },
+        .{ &.{ "FooTest.adds", "a.b.FooTest.subtracts" }, "a.b.FooTest#adds a.b.FooTest#subtracts" },
+        .{ &.{ "FooTest.adds", "FooTest.sub*" }, "a.b.FooTest" },
+        .{ &.{"BarTest"}, "" },
+    };
+    for (cases) |case| {
+        var out: std.ArrayList([]const u8) = .empty;
+        try select(a, case[0], "a.b.FooTest", &out);
+        try std.testing.expectEqualStrings(case[1], try std.mem.join(a, " ", out.items));
+    }
+}
 
 /// Discovers compiled `*Test.class` / `*Tests.class` files and executes them via
 /// JUnit 5 ConsoleLauncher, JUnit 4 JUnitCore, or direct `java` main invocation.
@@ -129,7 +230,15 @@ pub fn runTests(
             // Skip inner classes like FooTest$1.class
             if (std.mem.indexOfScalar(u8, rel, '$') != null) continue;
             const no_ext = rel[0 .. rel.len - ".class".len];
-            if (!std.mem.endsWith(u8, no_ext, "Test") and !std.mem.endsWith(u8, no_ext, "Tests")) continue;
+            if (!std.mem.endsWith(u8, no_ext, "Test") and !std.mem.endsWith(u8, no_ext, "Tests")) {
+                // Any other name still counts if the class uses a JUnit @Test.
+                const path = try fs_util.path.join(gpa, &.{ dir_p, rel });
+                defer gpa.free(path);
+                const bytes = try fs_util.readFileAlloc(gpa, io, path, 4 * 1024 * 1024);
+                defer gpa.free(bytes);
+                // A Spock specification is marked rather than named.
+                if (std.mem.indexOf(u8, bytes, "Lorg/junit/Test;") == null and std.mem.indexOf(u8, bytes, "Lorg/junit/jupiter/api/Test;") == null and std.mem.indexOf(u8, bytes, "Lorg/spockframework/runtime/model/SpecMetadata;") == null) continue;
+            }
             const fqcn = try gpa.dupe(u8, no_ext);
             std.mem.replaceScalar(u8, fqcn, '/', '.');
             try test_classes.append(gpa, fqcn);
@@ -139,6 +248,29 @@ pub fn runTests(
     if (test_classes.items.len == 0) {
         return .{ .success = true, .output = try gpa.dupe(u8, "no test classes found") };
     }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `Class` or `Class#method`, as `--tests` asks.
+    var picked: std.ArrayList([]const u8) = .empty;
+    for (test_classes.items) |name| try select(a, opts.filters, name, &picked);
+    const one_method = for (picked.items) |name| {
+        if (std.mem.indexOfScalar(u8, name, '#') != null) break true;
+    } else false;
+    if (picked.items.len == 0) {
+        return .{ .success = false, .output = try std.fmt.allocPrint(gpa, "no tests found for {s}", .{try std.mem.join(a, ", ", opts.filters)}) };
+    }
+
+    // `env K=V java -Dk=v <jvm args>`: what every runner below starts with.
+    var launch: std.ArrayList([]const u8) = .empty;
+    if (opts.environment.len > 0) {
+        try launch.append(a, "/usr/bin/env");
+        for (opts.environment) |e| try launch.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ e.key, e.val }));
+    }
+    try launch.append(a, tc.java_path);
+    for (opts.system_properties) |s| try launch.append(a, try std.fmt.allocPrint(a, "-D{s}={s}", .{ s.key, s.val }));
+    try launch.appendSlice(a, opts.jvm_args);
 
     const cp = try std.mem.join(gpa, ":", opts.classpath);
     defer gpa.free(cp);
@@ -162,19 +294,16 @@ pub fn runTests(
     if (has_junit5) {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.append(gpa, tc.java_path);
-        for (opts.jvm_args) |ja| try argv.append(gpa, ja);
+        try argv.appendSlice(gpa, launch.items);
         try argv.appendSlice(gpa, &.{ "-cp", cp, "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-banner" });
-        for (test_classes.items) |tc_name| {
-            try argv.append(gpa, "--select-class");
-            try argv.append(gpa, tc_name);
+        for (picked.items) |name| {
+            try argv.append(gpa, if (std.mem.indexOfScalar(u8, name, '#') != null) "--select-method" else "--select-class");
+            try argv.append(gpa, name);
         }
         if (build_metrics) |m| m.recordProcessSpawn();
         const res = try std.process.run(gpa, io, .{
             .argv = argv.items,
             .cwd = .{ .path = opts.cwd },
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(4 * 1024 * 1024),
         });
         defer {
             gpa.free(res.stdout);
@@ -192,16 +321,19 @@ pub fn runTests(
     if (has_junit4) {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.append(gpa, tc.java_path);
-        for (opts.jvm_args) |ja| try argv.append(gpa, ja);
-        try argv.appendSlice(gpa, &.{ "-cp", cp, "org.junit.runner.JUnitCore" });
-        for (test_classes.items) |tc_name| try argv.append(gpa, tc_name);
+        try argv.appendSlice(gpa, launch.items);
+        if (one_method) {
+            const source = try fs_util.path.join(a, &.{ opts.work_dir, "EldragRun.java" });
+            try fs_util.writeFile(io, source, junit4_methods);
+            try argv.appendSlice(gpa, &.{ "-cp", cp, source });
+        } else {
+            try argv.appendSlice(gpa, &.{ "-cp", cp, "org.junit.runner.JUnitCore" });
+        }
+        try argv.appendSlice(gpa, picked.items);
         if (build_metrics) |m| m.recordProcessSpawn();
         const res = try std.process.run(gpa, io, .{
             .argv = argv.items,
             .cwd = .{ .path = opts.cwd },
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(4 * 1024 * 1024),
         });
         defer {
             gpa.free(res.stdout);
@@ -213,13 +345,11 @@ pub fn runTests(
     // Direct main-method fallback for zero-dependency test suites
     var all_out: std.ArrayList(u8) = .empty;
     defer all_out.deinit(gpa);
-    for (test_classes.items) |tc_name| {
+    for (picked.items) |tc_name| {
         if (build_metrics) |m| m.recordProcessSpawn();
         const res = try std.process.run(gpa, io, .{
-            .argv = &.{ tc.java_path, "-ea", "-cp", cp, tc_name },
+            .argv = try std.mem.concat(a, []const u8, &.{ launch.items, &.{ "-ea", "-cp", cp, tc_name } }),
             .cwd = .{ .path = opts.cwd },
-            .stdout_limit = .limited(4 * 1024 * 1024),
-            .stderr_limit = .limited(4 * 1024 * 1024),
         });
         defer {
             gpa.free(res.stdout);

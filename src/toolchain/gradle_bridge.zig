@@ -1,13 +1,12 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const progress = @import("../progress.zig");
 const fs_util = @import("../fs_util.zig");
 const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
 const cas_mod = @import("../cache/cas.zig");
-const fp = @import("../cache/fingerprint.zig");
 const model = @import("../model/build_model.zig");
-const iface = @import("interface.zig");
 
 pub const TierStatus = enum {
     full_native,
@@ -100,13 +99,13 @@ pub fn analyzeWorkspaceCompatibility(gpa: Allocator, ws: *const model.WorkspaceC
 
         for (proj.plugins.items) |p| {
             switch (p.kind) {
-                .java, .java_library, .application, .kotlin_jvm => {},
-                .android_app, .android_lib, .android_test, .kotlin_android, .kotlin_compose, .ksp, .baselineprofile, .google_services, .firebase_crashlytics, .react_native => {
+                .java, .java_library, .application, .maven_publish, .groovy, .kotlin_jvm, .kotlin_kapt, .ksp, .kotlin_serialization, .kotlin_allopen, .kotlin_spring, .kotlin_noarg, .kotlin_jpa => {},
+                .kotlin_parcelize, .hilt, .room, .android_app, .android_lib, .android_test, .kotlin_android, .kotlin_compose, .baselineprofile, .google_services, .firebase_crashlytics, .react_native => {
                     if (!native_android) {
                         plg = .unsupported_native;
                     }
                 },
-                .groovy, .unknown => {
+                .unknown => {
                     plg = .unsupported_native;
                 },
             }
@@ -206,7 +205,6 @@ pub const BridgeBuildResult = struct {
     gpa: Allocator,
     status: metrics.TaskStatus,
     mapped_tasks: [][]u8,
-    action_key: [64]u8,
     outputs: []BridgeOutputFile,
     gradle_user_home_used: ?[]u8 = null,
     error_msg: ?[]u8 = null,
@@ -226,16 +224,14 @@ pub fn workspaceExternalStateDirAlloc(gpa: Allocator, cas_root: []const u8, ws_r
     return fs_util.path.join(gpa, &.{ cas_root, "workspaces", h[0..16] });
 }
 
-/// Executes Tier 2/3 Gradle projects with native Zig input fingerprinting, zero-JVM
-/// UP-TO-DATE & CAS FROM-CACHE short-circuiting, and ephemeral `--no-daemon` invocation.
+/// Runs Tier 2/3 projects in a `--no-daemon` Gradle. Eldrag never skips the run: build logic can
+/// read any file or variable, so only Gradle's own checks know whether outputs are current.
 pub fn executeEphemeralBridge(
     gpa: Allocator,
     io: Io,
     ws: *const model.WorkspaceConfig,
     cas: *cas_mod.CacheStore,
-    stat_cache: *fp.StatCache,
     env_map: *const std.process.Environ.Map,
-    toolchains: *const iface.ToolchainRegistry,
     build_metrics: ?*metrics.BuildMetrics,
     stdout: *Io.Writer,
     opts: BridgeBuildOptions,
@@ -243,105 +239,19 @@ pub fn executeEphemeralBridge(
     const mapped = try mapBridgeTasks(gpa, ws, opts.selectors);
     errdefer fs_util.freeStringList(gpa, mapped);
 
-    const is_clean = blk: {
-        for (mapped) |t| {
-            if (std.mem.eql(u8, t, "clean") or std.mem.endsWith(u8, t, ":clean")) break :blk true;
-        }
-        break :blk false;
-    };
-
     const android_home = resolveAndroidHome(gpa, io, env_map) catch null;
     defer if (android_home) |ah| gpa.free(ah);
 
-    const ak = try computeBridgeActionKey(gpa, io, ws, stat_cache, toolchains.java.version, android_home, mapped);
-
-    const state_dir = try workspaceExternalStateDirAlloc(gpa, cas.root_dir, ws.root_dir);
-    defer gpa.free(state_dir);
-
     const tasks_joined = try std.mem.join(gpa, "+", mapped);
     defer gpa.free(tasks_joined);
-    const tasks_hash = hash.sha256Bytes(tasks_joined);
-    const state_file_name = try std.fmt.allocPrint(gpa, "bridge_{s}.json", .{tasks_hash[0..16]});
-    defer gpa.free(state_file_name);
-    const state_path = try fs_util.path.join(gpa, &.{ state_dir, state_file_name });
-    defer gpa.free(state_path);
-
     const bridge_task_label = try std.fmt.allocPrint(gpa, "bridge:{s}", .{tasks_joined});
     defer gpa.free(bridge_task_label);
 
-    // 1. Native Zig UP-TO-DATE check (0 JVMs spawned!)
-    if (!is_clean and !opts.rerun_tasks) {
-        if (try fp.isTaskUpToDate(gpa, io, stat_cache, state_path, &ak, null)) {
-            const outs = try readRecordedOutputsFromState(gpa, io, state_path);
-            if (build_metrics) |m| {
-                m.recordTask(bridge_task_label, .up_to_date, 0, ak) catch {};
-            }
-            return .{
-                .gpa = gpa,
-                .status = .up_to_date,
-                .mapped_tasks = mapped,
-                .action_key = ak,
-                .outputs = outs,
-            };
-        }
-    }
-
-    // 2. CAS FROM-CACHE check (0 JVMs spawned!)
-    if (!is_clean and !opts.no_cache and !opts.rerun_tasks) {
-        if (try cas.getAction(gpa, &ak)) |act_val| {
-            var act = act_val;
-            defer act.deinit(gpa);
-
-            var restored = try gpa.alloc(BridgeOutputFile, act.outputs.len);
-            var filled: usize = 0;
-            errdefer {
-                for (restored[0..filled]) |o| gpa.free(o.path);
-                gpa.free(restored);
-            }
-
-            var recs = try gpa.alloc(fp.OutputFileRecord, act.outputs.len);
-            defer gpa.free(recs);
-
-            for (act.outputs, 0..) |o, i| {
-                const bp = try cas.blobPathAlloc(gpa, &o.sha256);
-                defer gpa.free(bp);
-                const dest = try fs_util.resolvePath(gpa, ws.root_dir, o.rel_path);
-                try fs_util.copyFileCreatingParents(io, bp, dest);
-
-                restored[i] = .{
-                    .path = dest,
-                    .sha256 = o.sha256,
-                    .size = o.size,
-                };
-                filled += 1;
-                recs[i] = .{
-                    .rel_path = dest,
-                    .sha256 = o.sha256,
-                    .size = o.size,
-                };
-            }
-
-            try fp.saveTaskState(gpa, io, state_path, bridge_task_label, &ak, recs);
-            if (build_metrics) |m| {
-                m.recordTask(bridge_task_label, .from_cache, 0, ak) catch {};
-            }
-            return .{
-                .gpa = gpa,
-                .status = .from_cache,
-                .mapped_tasks = mapped,
-                .action_key = ak,
-                .outputs = restored,
-            };
-        }
-    }
-
-    // 3. Ephemeral zero-daemon Gradle execution
     const gradlew_path = try findGradleExecutable(gpa, io, ws.root_dir, env_map) orelse {
         return .{
             .gpa = gpa,
             .status = .failed,
             .mapped_tasks = mapped,
-            .action_key = ak,
             .outputs = try gpa.alloc(BridgeOutputFile, 0),
             .error_msg = try gpa.dupe(u8, "neither ./gradlew nor gradle found on PATH"),
         };
@@ -392,6 +302,8 @@ pub fn executeEphemeralBridge(
         "--console=plain",
     });
     if (opts.offline) try argv.append(gpa, "--offline");
+    if (opts.rerun_tasks) try argv.append(gpa, "--rerun-tasks");
+    if (opts.no_cache) try argv.append(gpa, "--no-build-cache");
 
     if (!opts.quiet) {
         try stdout.print("Spawning ephemeral zero-daemon Gradle worker: {s}", .{gradlew_path});
@@ -403,6 +315,8 @@ pub fn executeEphemeralBridge(
     const t0 = Io.Clock.awake.now(io);
     if (build_metrics) |m| m.recordProcessSpawn();
 
+    // Gradle draws its own progress from here.
+    progress.idle();
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .path = ws.root_dir },
@@ -414,83 +328,23 @@ pub fn executeEphemeralBridge(
     const dur_ms = t0.untilNow(io, .awake).toMilliseconds();
 
     if (!term.success()) {
-        if (build_metrics) |m| m.recordTask(bridge_task_label, .failed, dur_ms, ak) catch {};
+        if (build_metrics) |m| m.recordTask(bridge_task_label, .failed, dur_ms, null) catch {};
         return .{
             .gpa = gpa,
             .status = .failed,
             .mapped_tasks = mapped,
-            .action_key = ak,
             .outputs = try gpa.alloc(BridgeOutputFile, 0),
             .gradle_user_home_used = used_guh,
             .error_msg = try std.fmt.allocPrint(gpa, "ephemeral Gradle worker failed ({f})", .{term}),
         };
     }
 
-    if (is_clean) {
-        fs_util.deleteFileIfExists(io, state_path) catch {};
-        if (build_metrics) |m| m.recordTask(bridge_task_label, .executed, dur_ms, ak) catch {};
-        return .{
-            .gpa = gpa,
-            .status = .executed,
-            .mapped_tasks = mapped,
-            .action_key = ak,
-            .outputs = try gpa.alloc(BridgeOutputFile, 0),
-            .gradle_user_home_used = used_guh,
-        };
-    }
-
-    // Snapshot generated APK/AAB outputs matching built variants
     const outs = try collectBridgeOutputs(gpa, io, ws, mapped);
-    errdefer {
-        for (outs) |o| gpa.free(o.path);
-        gpa.free(outs);
-    }
-
-    var state_recs = try gpa.alloc(fp.OutputFileRecord, outs.len);
-    defer gpa.free(state_recs);
-    var total_out_bytes: u64 = 0;
-    for (outs, 0..) |*o, i| {
-        total_out_bytes += o.size;
-        state_recs[i] = .{
-            .rel_path = o.path,
-            .sha256 = o.sha256,
-            .size = o.size,
-        };
-    }
-    try fp.saveTaskState(gpa, io, state_path, bridge_task_label, &ak, state_recs);
-
-    // Store outputs into CAS if within half the cache max budget
-    const cas_budget = cas.stats().max_bytes;
-    if (outs.len > 0 and total_out_bytes <= cas_budget / 2) {
-        var act_outs = try gpa.alloc(cas_mod.ActionOutput, outs.len);
-        defer gpa.free(act_outs);
-        var rel_bufs = try gpa.alloc([]u8, outs.len);
-        var rel_filled: usize = 0;
-        defer {
-            for (rel_bufs[0..rel_filled]) |rb| gpa.free(rb);
-            gpa.free(rel_bufs);
-        }
-
-        for (outs, 0..) |*o, i| {
-            _ = try cas.putFile(o.path, .artifact);
-            const rel = try fs_util.path.relativeAlloc(gpa, ws.root_dir, env_map, ws.root_dir, o.path);
-            rel_bufs[i] = rel;
-            rel_filled += 1;
-            act_outs[i] = .{
-                .rel_path = rel,
-                .sha256 = o.sha256,
-                .size = o.size,
-            };
-        }
-        try cas.putAction(bridge_task_label, &ak, act_outs);
-    }
-
-    if (build_metrics) |m| m.recordTask(bridge_task_label, .executed, dur_ms, ak) catch {};
+    if (build_metrics) |m| m.recordTask(bridge_task_label, .executed, dur_ms, null) catch {};
     return .{
         .gpa = gpa,
         .status = .executed,
         .mapped_tasks = mapped,
-        .action_key = ak,
         .outputs = outs,
         .gradle_user_home_used = used_guh,
     };
@@ -572,129 +426,6 @@ fn findGradleExecutable(
     return null;
 }
 
-fn computeBridgeActionKey(
-    gpa: Allocator,
-    io: Io,
-    ws: *const model.WorkspaceConfig,
-    stat_cache: *fp.StatCache,
-    java_ver: []const u8,
-    android_home: ?[]const u8,
-    mapped_tasks: []const []u8,
-) ![64]u8 {
-    var refs: std.ArrayList(fp.InputFileRef) = .empty;
-    defer {
-        for (refs.items) |r| {
-            gpa.free(r.rel_path);
-            gpa.free(r.abs_path);
-        }
-        refs.deinit(gpa);
-    }
-
-    const skip = [_][]const u8{ "node_modules", "build", ".gradle", ".cxx", ".git", ".kotlin", ".eldrag", "ios" };
-
-    // Root Gradle scripts/properties
-    const root_files = [_][]const u8{
-        "settings.gradle",
-        "settings.gradle.kts",
-        "build.gradle",
-        "build.gradle.kts",
-        "gradle.properties",
-        "local.properties",
-        "gradle/wrapper/gradle-wrapper.properties",
-    };
-    for (root_files) |rf| {
-        const abs = try fs_util.path.join(gpa, &.{ ws.root_dir, rf });
-        if (fs_util.fileExists(io, abs)) {
-            try refs.append(gpa, .{
-                .rel_path = try std.fmt.allocPrint(gpa, "gradle-root/{s}", .{rf}),
-                .abs_path = abs,
-            });
-        } else {
-            gpa.free(abs);
-        }
-    }
-
-    // Per-subproject scripts, manifests, keystores, and src/**
-    for (ws.projects.items) |proj| {
-        for ([_][]const u8{ "build.gradle", "build.gradle.kts", "proguard-rules.pro", "google-services.json", "debug.keystore" }) |pf| {
-            const abs = try fs_util.path.join(gpa, &.{ proj.dir, pf });
-            if (fs_util.fileExists(io, abs)) {
-                try refs.append(gpa, .{
-                    .rel_path = try std.fmt.allocPrint(gpa, "proj/{s}/{s}", .{ proj.name, pf }),
-                    .abs_path = abs,
-                });
-            } else {
-                gpa.free(abs);
-            }
-        }
-
-        const src_dir = try fs_util.path.join(gpa, &.{ proj.dir, "src" });
-        defer gpa.free(src_dir);
-        const src_files = try fs_util.collectFilesFilteredSorted(gpa, io, src_dir, null, &skip);
-        defer fs_util.freeStringList(gpa, src_files);
-        for (src_files) |rel| {
-            try refs.append(gpa, .{
-                .rel_path = try std.fmt.allocPrint(gpa, "proj/{s}/src/{s}", .{ proj.name, rel }),
-                .abs_path = try fs_util.resolvePath(gpa, src_dir, rel),
-            });
-        }
-    }
-
-    // React Native JS/TS/config inputs if detected
-    if (ws.rn_root_dir) |rn_root| {
-        const rn_cfg_files = [_][]const u8{
-            "package.json",
-            "yarn.lock",
-            "package-lock.json",
-            "app.json",
-            "index.js",
-            "App.tsx",
-            "App.ts",
-            "App.js",
-            "babel.config.js",
-            "metro.config.js",
-            "tsconfig.json",
-        };
-        for (rn_cfg_files) |rf| {
-            const abs = try fs_util.path.join(gpa, &.{ rn_root, rf });
-            if (fs_util.fileExists(io, abs)) {
-                try refs.append(gpa, .{
-                    .rel_path = try std.fmt.allocPrint(gpa, "rn/{s}", .{rf}),
-                    .abs_path = abs,
-                });
-            } else {
-                gpa.free(abs);
-            }
-        }
-
-        const rn_src = try fs_util.path.join(gpa, &.{ rn_root, "src" });
-        defer gpa.free(rn_src);
-        const rn_src_files = try fs_util.collectFilesFilteredSorted(gpa, io, rn_src, null, &skip);
-        defer fs_util.freeStringList(gpa, rn_src_files);
-        for (rn_src_files) |rel| {
-            try refs.append(gpa, .{
-                .rel_path = try std.fmt.allocPrint(gpa, "rn/src/{s}", .{rel}),
-                .abs_path = try fs_util.resolvePath(gpa, rn_src, rel),
-            });
-        }
-    }
-
-    var flags = try gpa.alloc([]const u8, mapped_tasks.len);
-    defer gpa.free(flags);
-    for (mapped_tasks, 0..) |mt, i| flags[i] = mt;
-
-    const extras: []const []const u8 = if (android_home) |ah| &.{ah} else &.{};
-
-    return fp.computeActionKey(gpa, stat_cache, .{
-        .task_name = "eldrag-ephemeral-bridge",
-        .tool_version = java_ver,
-        .flags = flags,
-        .script_hashes = &.{ws.settings_sha256},
-        .input_files = refs.items,
-        .extra_strings = extras,
-    });
-}
-
 fn collectBridgeOutputs(
     gpa: Allocator,
     io: Io,
@@ -740,41 +471,6 @@ fn collectBridgeOutputs(
     }
 
     return try results.toOwnedSlice(gpa);
-}
-
-fn readRecordedOutputsFromState(gpa: Allocator, io: Io, state_path: []const u8) ![]BridgeOutputFile {
-    const JsonTaskOutput = struct {
-        rel_path: []const u8,
-        sha256: []const u8,
-        size: u64,
-    };
-    const JsonTaskState = struct {
-        outputs: []const JsonTaskOutput,
-    };
-
-    const raw = try fs_util.readFileAlloc(gpa, io, state_path, 16 * 1024 * 1024);
-    defer gpa.free(raw);
-    const parsed = try std.json.parseFromSlice(JsonTaskState, gpa, raw, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-
-    var outs = try gpa.alloc(BridgeOutputFile, parsed.value.outputs.len);
-    var filled: usize = 0;
-    errdefer {
-        for (outs[0..filled]) |o| gpa.free(o.path);
-        gpa.free(outs);
-    }
-
-    for (parsed.value.outputs, 0..) |o, i| {
-        var sha: [64]u8 = @splat('0');
-        if (o.sha256.len == 64) @memcpy(&sha, o.sha256);
-        outs[i] = .{
-            .path = try gpa.dupe(u8, o.rel_path),
-            .sha256 = sha,
-            .size = o.size,
-        };
-        filled += 1;
-    }
-    return outs;
 }
 
 test "analyzeWorkspaceCompatibility separates configuration, task, and plugin compatibility" {

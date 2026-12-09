@@ -1,4 +1,5 @@
 const std = @import("std");
+const progress = @import("progress.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -112,6 +113,7 @@ pub const BuildMetrics = struct {
         duration_ms: i64,
         action_key: ?[64]u8,
     ) !void {
+        progress.finished(task_name, status, duration_ms);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 

@@ -37,6 +37,8 @@ pub const DiscoverOptions = struct {
     offline: bool = false,
     ephemeral_dir: ?[]const u8 = null,
     require_exact_version: bool = false,
+    /// Use the Maven `kotlin-compiler-embeddable` even if a local `kotlinc` would do.
+    embeddable_only: bool = false,
 };
 
 /// Owns discovered native/JVM toolchains behind an explicit isolation interface.
@@ -178,34 +180,37 @@ pub const ToolchainRegistry = struct {
             return error.KotlincNotFound;
         }
 
-        // 2. Environment variables ($ELDRAG_KOTLINC, $KOTLIN_HOME)
-        if (self.env_map) |em| {
-            if (em.get("ELDRAG_KOTLINC")) |ek| {
-                if (fs_util.fileExists(self.io, ek)) {
-                    try self.initCliKotlin(a, ek, cas);
+        // Compiler plugins are published for the embeddable compiler only, so they skip local installs.
+        if (!opts.embeddable_only) {
+            // 2. Environment variables ($ELDRAG_KOTLINC, $KOTLIN_HOME)
+            if (self.env_map) |em| {
+                if (em.get("ELDRAG_KOTLINC")) |ek| {
+                    if (fs_util.fileExists(self.io, ek)) {
+                        try self.initCliKotlin(a, ek, cas);
+                        if (!opts.require_exact_version or kotlinVersionMatches(self.kotlin.version, opts.kotlin_version)) return;
+                        self.kotlin = .{};
+                    }
+                }
+            }
+
+            if (try findTool(a, self.io, self.env_map, "KOTLIN_HOME", "kotlinc")) |path_kc| {
+                try self.initCliKotlin(a, path_kc, cas);
+                if (!opts.require_exact_version or kotlinVersionMatches(self.kotlin.version, opts.kotlin_version)) return;
+                self.kotlin = .{};
+            }
+
+            // 3. Common macOS / Android Studio / Homebrew locations
+            const well_known = [_][]const u8{
+                "/opt/homebrew/bin/kotlinc",
+                "/usr/local/bin/kotlinc",
+                "/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/bin/kotlinc",
+            };
+            for (well_known) |cand| {
+                if (fs_util.fileExists(self.io, cand)) {
+                    try self.initCliKotlin(a, cand, cas);
                     if (!opts.require_exact_version or kotlinVersionMatches(self.kotlin.version, opts.kotlin_version)) return;
                     self.kotlin = .{};
                 }
-            }
-        }
-
-        if (try findTool(a, self.io, self.env_map, "KOTLIN_HOME", "kotlinc")) |path_kc| {
-            try self.initCliKotlin(a, path_kc, cas);
-            if (!opts.require_exact_version or kotlinVersionMatches(self.kotlin.version, opts.kotlin_version)) return;
-            self.kotlin = .{};
-        }
-
-        // 3. Common macOS / Android Studio / Homebrew locations
-        const well_known = [_][]const u8{
-            "/opt/homebrew/bin/kotlinc",
-            "/usr/local/bin/kotlinc",
-            "/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/bin/kotlinc",
-        };
-        for (well_known) |cand| {
-            if (fs_util.fileExists(self.io, cand)) {
-                try self.initCliKotlin(a, cand, cas);
-                if (!opts.require_exact_version or kotlinVersionMatches(self.kotlin.version, opts.kotlin_version)) return;
-                self.kotlin = .{};
             }
         }
 
@@ -420,8 +425,6 @@ fn queryVersionLine(
     if (build_metrics) |m| m.recordProcessSpawn();
     const res = try std.process.run(gpa, io, .{
         .argv = argv,
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
     });
     defer {
         gpa.free(res.stdout);

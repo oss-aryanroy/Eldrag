@@ -3,7 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("../fs_util.zig");
 
-const ZipEntryRecord = struct {
+pub const Entry = struct {
     archive_path: []u8,
     data: []u8,
     crc32: u32,
@@ -34,7 +34,7 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
     var seen = std.StringHashMap(void).init(gpa);
     defer seen.deinit();
 
-    var entries: std.ArrayList(ZipEntryRecord) = .empty;
+    var entries: std.ArrayList(Entry) = .empty;
     defer {
         for (entries.items) |e| {
             gpa.free(e.archive_path);
@@ -50,12 +50,26 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
 
         for (rels) |rel| {
             if (std.mem.eql(u8, rel, "META-INF/MANIFEST.MF")) continue;
-            if (seen.contains(rel)) continue;
+            const is_service = std.mem.startsWith(u8, rel, "META-INF/services/");
+            if (seen.contains(rel) and !is_service) continue;
 
             const abs = try fs_util.resolvePath(gpa, dir_path, rel);
             defer gpa.free(abs);
             const data = try fs_util.readFileAlloc(gpa, io, abs, 256 * 1024 * 1024);
             errdefer gpa.free(data);
+
+            if (seen.contains(rel)) {
+                for (entries.items) |*e| {
+                    if (!std.mem.eql(u8, e.archive_path, rel)) continue;
+                    const merged = try std.mem.concat(gpa, u8, &.{ e.data, "\n", data });
+                    gpa.free(e.data);
+                    gpa.free(data);
+                    e.data = merged;
+                    e.crc32 = std.hash.Crc32.hash(merged);
+                    break;
+                }
+                continue;
+            }
 
             const arc_path = try gpa.dupe(u8, rel);
             errdefer gpa.free(arc_path);
@@ -70,8 +84,8 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
     }
 
     // Sort all non-manifest entries lexicographically for 100% deterministic output
-    std.mem.sort(ZipEntryRecord, entries.items, {}, struct {
-        fn lessThan(_: void, a: ZipEntryRecord, b: ZipEntryRecord) bool {
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
             return std.mem.order(u8, a.archive_path, b.archive_path) == .lt;
         }
     }.lessThan);
@@ -95,6 +109,11 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
         .crc32 = std.hash.Crc32.hash(manifest_data),
     });
 
+    try writeEntries(gpa, io, entries.items, opts.output_jar_path);
+}
+
+/// An uncompressed zip of `entries`, in the order given.
+pub fn writeEntries(gpa: Allocator, io: Io, entries: []Entry, output_path: []const u8) !void {
     // Normalized DOS epoch timestamp (1980-01-01 00:00:00) for reproducible JARs
     const dos_time: u16 = 0;
     const dos_date: u16 = 0x0021;
@@ -104,7 +123,7 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
     defer out.deinit(gpa);
 
     // 1. Local File Headers + payloads
-    for (entries.items) |*e| {
+    for (entries) |*e| {
         e.local_header_offset = @intCast(out.items.len);
         const name_len: u16 = @intCast(e.archive_path.len);
         const size32: u32 = @intCast(e.data.len);
@@ -126,7 +145,7 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
 
     // 2. Central Directory
     const cd_offset: u32 = @intCast(out.items.len);
-    for (entries.items) |e| {
+    for (entries) |e| {
         const name_len: u16 = @intCast(e.archive_path.len);
         const size32: u32 = @intCast(e.data.len);
 
@@ -152,7 +171,7 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
     const cd_size: u32 = @intCast(out.items.len - cd_offset);
 
     // 3. End of Central Directory (EOCD)
-    const entry_count: u16 = @intCast(entries.items.len);
+    const entry_count: u16 = @intCast(entries.len);
     try writeU32(&out, gpa, 0x06054b50);
     try writeU16(&out, gpa, 0); // Disk number
     try writeU16(&out, gpa, 0); // CD start disk
@@ -162,7 +181,7 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
     try writeU32(&out, gpa, cd_offset);
     try writeU16(&out, gpa, 0); // Comment len
 
-    try fs_util.writeFileAtomic(gpa, io, opts.output_jar_path, out.items);
+    try fs_util.writeFileAtomic(gpa, io, output_path, out.items);
 }
 
 test "writeDeterministicJar produces reproducible JDK-valid JAR archives" {
@@ -213,8 +232,6 @@ test "writeDeterministicJar produces reproducible JDK-valid JAR archives" {
     if (fs_util.fileExists(io, "/usr/bin/jar")) {
         const res = try std.process.run(gpa, io, .{
             .argv = &.{ "/usr/bin/jar", "tf", jar1 },
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(64 * 1024),
         });
         defer {
             gpa.free(res.stdout);

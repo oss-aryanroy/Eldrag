@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const progress = @import("../progress.zig");
 const fs_util = @import("../fs_util.zig");
 const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
@@ -144,21 +145,18 @@ pub fn prepareRnProject(
     const node_bin = try findNodeBinary(a, io, env_map);
     const cli_js = try fs_util.path.join(a, &.{ rn_pkg_dir, "cli.js" });
 
+    progress.step(":rn:config");
     const t_cfg0 = Io.Clock.awake.now(io);
     if (build_metrics) |m| m.recordProcessSpawn();
     const cfg_proc = if (fs_util.fileExists(io, cli_js))
         try std.process.run(gpa, io, .{
             .argv = &.{ node_bin, cli_js, "config" },
             .cwd = .{ .path = rn_root },
-            .stdout_limit = .limited(8 * 1024 * 1024),
-            .stderr_limit = .limited(2 * 1024 * 1024),
         })
     else
         try std.process.run(gpa, io, .{
             .argv = &.{ "npx", "--no-install", "react-native", "config" },
             .cwd = .{ .path = rn_root },
-            .stdout_limit = .limited(8 * 1024 * 1024),
-            .stderr_limit = .limited(2 * 1024 * 1024),
         });
     defer {
         gpa.free(cfg_proc.stdout);
@@ -467,7 +465,14 @@ pub fn prepareRnProject(
             try appendUniqueDep(a, &extra_deps, md);
         }
 
-        const skip_ksp_for_legacy_async = std.mem.eql(u8, dep.dep_name, "@react-native-async-storage/async-storage") and !use_next_storage;
+        // Only v2 has the optional "next storage" (and a javaPackage/kotlinPackage split); v3 always needs Room.
+        const async_v2_layout = blk: {
+            for ([_][]const u8{ "src/javaPackage", "src/kotlinPackage" }) |rel| {
+                if (fs_util.dirExists(io, try fs_util.path.join(a, &.{ dep.source_dir, rel }))) break :blk true;
+            }
+            break :blk false;
+        };
+        const skip_ksp_for_legacy_async = std.mem.eql(u8, dep.dep_name, "@react-native-async-storage/async-storage") and async_v2_layout and !use_next_storage;
         if (mod_ksp_procs.items.len > 0 and !skip_ksp_for_legacy_async) {
             const mod_kt_ver = local_vars.get("kotlinVersion") orelse kotlin_version;
             const mod_ksp_ver = local_vars.get("kspVersion") orelse ksp.kspVersionForKotlin(mod_kt_ver);
@@ -635,6 +640,7 @@ pub fn prepareRnProject(
         else
             final_bundle;
 
+        progress.step(":rn:bundleJs");
         const t_bun0 = Io.Clock.awake.now(io);
         var bundle_cache_key: ?[64]u8 = null;
         var bundle_cache_hit = false;
@@ -697,8 +703,6 @@ pub fn prepareRnProject(
             const bundle_proc = try std.process.run(gpa, io, .{
                 .argv = bun_argv.items,
                 .cwd = .{ .path = rn_root },
-                .stdout_limit = .limited(4 * 1024 * 1024),
-                .stderr_limit = .limited(4 * 1024 * 1024),
             });
             defer {
                 gpa.free(bundle_proc.stdout);
@@ -710,6 +714,7 @@ pub fn prepareRnProject(
             if (!bundle_proc.term.success()) return error.ReactNativeBundleFailed;
 
             if (hermesc_path) |hc| {
+                progress.step(":rn:hermesCompile");
                 const t_hm0 = Io.Clock.awake.now(io);
                 if (build_metrics) |m| m.recordProcessSpawn();
                 const h_proc = try std.process.run(gpa, io, .{
@@ -724,8 +729,6 @@ pub fn prepareRnProject(
                         metro_out,
                     },
                     .cwd = .{ .path = rn_root },
-                    .stdout_limit = .limited(2 * 1024 * 1024),
-                    .stderr_limit = .limited(2 * 1024 * 1024),
                 });
                 defer {
                     gpa.free(h_proc.stdout);
@@ -1046,13 +1049,12 @@ fn runBatchCodegen(
     const script_path = try fs_util.path.join(a, &.{ codegen_root, "run-codegen.cjs" });
     try fs_util.writeFileAtomic(gpa, io, script_path, script);
 
+    progress.step(":rn:codegen");
     const t0 = Io.Clock.awake.now(io);
     if (build_metrics) |m| m.recordProcessSpawn();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ node_bin, script_path },
         .cwd = .{ .path = rn_root },
-        .stdout_limit = .limited(2 * 1024 * 1024),
-        .stderr_limit = .limited(2 * 1024 * 1024),
     });
     defer {
         gpa.free(res.stdout);
