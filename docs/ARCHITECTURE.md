@@ -25,6 +25,7 @@ Standard Gradle builds incur substantial memory, storage, and startup overhead f
 | Java compilation & tests | **Reuse (`javac`, `java`, JUnit)** | `@argfile` invocation via isolated `JavaToolchain` boundary |
 | Kotlin compilation | **Reuse (`kotlinc` / `kotlin-compiler-embeddable`)** | Discovered `kotlinc` or Maven-resolved `K2JVMCompiler` via `KotlinToolchain` boundary |
 | Android toolchain (Phase 3) | **Reuse (Android SDK)** | Direct native orchestration of `aapt2`, `d8`, `r8`, `apksigner` from `$ANDROID_HOME` |
+| Crashlytics (Android) | **Hybrid (native IDs, reuse upload tool)** | Mapping ID and native build IDs generated in Zig exactly as the Gradle plugin does; after signing, Google's `firebase-crashlytics-buildtools` uploads the R8 mapping and native symbols (`dump_syms` from unstripped copies kept by the NDK step). A failed upload is a `FAILED` task, never a failed build |
 
 ---
 
@@ -75,11 +76,13 @@ flowchart TD
 - `coords.zig` implements Maven coordinate parsing (`group:artifact:version[:classifier][@ext]`), range checking (`[1.0,2.0)`), and Maven `ComparableVersion` ordering (`alpha < beta < milestone < rc < snapshot < "" / final / ga < sp`).
 - `pom.zig` implements a streaming XML POM parser supporting parent POM inheritance, `<properties>` `${...}` interpolation, BOM `<scope>import</scope>`, `<dependencyManagement>`, `<relocation>`, `<optional>`, and `<exclusions>`.
 - `resolver.zig` resolves transitive graphs via BFS with cycle tracking, inherited wildcard exclusions, `.sha256` sidecar integrity verification on downloads, local `~/.m2/repository` import, `highest` (Gradle default) vs `nearest` conflict resolution, and post-conflict reachability pruning so transitive dependencies exclusive to evicted versions are dropped.
-- `lockfile.zig` persists verified dependency locks under `.eldrag/locks/<module>_<bucket>.json` keyed by `SHA-256(deps + repos + conflict_strategy)`. On warm builds, `tryLoad` verifies every referenced CAS blob exists and avoids all HTTP calls and POM parsing.
+- `lockfile.zig` persists verified dependency locks under `build/eldrag/locks/<module>_<bucket>.json` keyed by `SHA-256(deps + repos + conflict_strategy)`. On warm builds, `tryLoad` verifies every referenced CAS blob exists and avoids all HTTP calls and POM parsing.
 
 ### 3.4 Storage and Cache Engine (`src/cache/`)
 
-Layout under `<cache_root>` (default `~/.eldrag/cache`):
+Eldrag keeps two stores, both laid out as below. The dependency cache is `<eldrag_home>/cache` (default `~/.eldrag/cache`, shared by every project) and holds blobs, jar views, coordinates and tools. Task results (`actions/` and the blobs they name) live in a second store at `<project>/build/eldrag/cache`, next to the project's `state/`, `locks/` and `stat-cache.json`. `clean` keeps `build/eldrag`. Every cache key includes a hash of the running Eldrag binary, so results from another build are never reused.
+
+Layout under `<cache_root>`:
 
 ```text
 <cache_root>/

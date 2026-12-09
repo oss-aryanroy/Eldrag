@@ -30,7 +30,60 @@ pub const PackageApkOptions = struct {
     /// Lay entries out as a bundletool base module (for `.aab`) instead of an APK.
     /// `ap_path` must then hold proto-format resources.
     bundle_module: bool = false,
+    /// `packaging { excludes }`: Ant-style patterns over archive paths; matches are left out.
+    excludes: []const []const u8 = &.{},
 };
+
+/// Ant-style match as Gradle's packaging patterns use it: `*` and `?` stay inside one path
+/// segment, `**` spans any number of them, `{a,b}` is a choice and a leading `/` is ignored.
+pub fn antMatch(pattern: []const u8, path: []const u8) bool {
+    const pat = std.mem.trimStart(u8, pattern, "/");
+    const target = std.mem.trimStart(u8, path, "/");
+    if (std.mem.indexOfScalar(u8, pat, '{')) |open| {
+        if (std.mem.indexOfScalarPos(u8, pat, open, '}')) |close| {
+            var alts = std.mem.splitScalar(u8, pat[open + 1 .. close], ',');
+            while (alts.next()) |alt| {
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const expanded = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pat[0..open], alt, pat[close + 1 ..] }) catch continue;
+                if (antMatch(expanded, target)) return true;
+            }
+            return false;
+        }
+    }
+    return matchSegments(pat, target);
+}
+
+fn matchSegments(pat: []const u8, path: []const u8) bool {
+    if (std.mem.startsWith(u8, pat, "**")) {
+        const rest = if (pat.len > 2 and pat[2] == '/') pat[3..] else pat[2..];
+        if (rest.len == 0) return true;
+        var tail = path;
+        while (true) {
+            if (matchSegments(rest, tail)) return true;
+            const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return false;
+            tail = tail[slash + 1 ..];
+        }
+    }
+    const ps = std.mem.indexOfScalar(u8, pat, '/');
+    const ts = std.mem.indexOfScalar(u8, path, '/');
+    if (!matchSegment(pat[0 .. ps orelse pat.len], path[0 .. ts orelse path.len])) return false;
+    if (ps == null or ts == null) return ps == null and ts == null;
+    return matchSegments(pat[ps.? + 1 ..], path[ts.? + 1 ..]);
+}
+
+fn matchSegment(pat: []const u8, text: []const u8) bool {
+    if (pat.len == 0) return text.len == 0;
+    return switch (pat[0]) {
+        '*' => matchSegment(pat[1..], text) or (text.len > 0 and matchSegment(pat, text[1..])),
+        '?' => text.len > 0 and matchSegment(pat[1..], text[1..]),
+        else => text.len > 0 and pat[0] == text[0] and matchSegment(pat[1..], text[1..]),
+    };
+}
+
+pub fn isExcluded(excludes: []const []const u8, archive_path: []const u8) bool {
+    for (excludes) |ex| if (antMatch(ex, archive_path)) return true;
+    return false;
+}
 
 pub const SignApkOptions = struct {
     java_path: []const u8,
@@ -85,6 +138,7 @@ const ZipStreamWriter = struct {
     offset: u64 = 0,
     seen: std.StringHashMap(void),
     cd_records: std.ArrayList(CdRecord) = .empty,
+    excludes: []const []const u8 = &.{},
 
     fn init(gpa: Allocator, io: Io, out_path: []const u8, out_buf: []u8) !ZipStreamWriter {
         if (fs_util.path.dirname(out_path)) |parent| {
@@ -109,6 +163,11 @@ const ZipStreamWriter = struct {
         var it = self.seen.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.seen.deinit();
+    }
+
+    /// Already written, or left out by `packaging { excludes }`.
+    fn skips(self: *const ZipStreamWriter, archive_path: []const u8) bool {
+        return self.seen.contains(archive_path) or isExcluded(self.excludes, archive_path);
     }
 
     fn writeBytes(self: *ZipStreamWriter, data: []const u8) !void {
@@ -196,7 +255,7 @@ const ZipStreamWriter = struct {
     }
 
     fn writeStoredFile(self: *ZipStreamWriter, archive_path: []const u8, file_path: []const u8, alignment: u64) !void {
-        if (self.seen.contains(archive_path)) return;
+        if (self.skips(archive_path)) return;
 
         var f = try fs_util.openFile(self.io, file_path, .{});
         defer f.close(self.io);
@@ -228,7 +287,7 @@ const ZipStreamWriter = struct {
     }
 
     fn writeStoredBytes(self: *ZipStreamWriter, archive_path: []const u8, bytes: []const u8, alignment: u64) !void {
-        if (self.seen.contains(archive_path)) return;
+        if (self.skips(archive_path)) return;
         const crc = std.hash.Crc32.hash(bytes);
         const sz: u32 = @intCast(bytes.len);
         try self.beginEntry(archive_path, 0, 0, 0x0021, crc, sz, sz, alignment);
@@ -242,7 +301,7 @@ const ZipStreamWriter = struct {
         fallback_alignment: u64,
         release_level: bool,
     ) !void {
-        if (self.seen.contains(archive_path)) return;
+        if (self.skips(archive_path)) return;
 
         var f = try fs_util.openFile(self.io, file_path, .{});
         defer f.close(self.io);
@@ -331,7 +390,7 @@ const ZipStreamWriter = struct {
 
             var arc_buf: [std.fs.max_path_bytes + 5]u8 = undefined;
             const arc = try entryName(&arc_buf, layout, fname);
-            if (self.seen.contains(arc)) continue;
+            if (self.skips(arc)) continue;
 
             // Compute raw data offset in source zip via local file header
             try reader.seekTo(entry.file_offset);
@@ -418,6 +477,7 @@ pub fn packageAlignedApk(
     var out_buf: [64 * 1024]u8 = undefined;
     var zw = try ZipStreamWriter.init(gpa, io, opts.output_unsigned_apk_path, &out_buf);
     defer zw.deinit();
+    zw.excludes = opts.excludes;
 
     var services = std.StringHashMap(std.ArrayList(u8)).init(gpa);
     defer {
@@ -548,39 +608,42 @@ pub fn signApk(
         try fs_util.createDirPath(io, opts.scratch_dir);
         ks_path = try fs_util.path.join(gpa, &.{ opts.scratch_dir, "debug.keystore" });
         free_ks = true;
-        if (build_metrics) |m| m.recordProcessSpawn();
-        const kgen = try std.process.run(gpa, io, .{
-            .argv = &.{
-                opts.keytool_path,
-                "-genkeypair",
-                "-v",
-                "-keystore",
-                ks_path,
-                "-storepass",
-                "android",
-                "-alias",
-                "androiddebugkey",
-                "-keypass",
-                "android",
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "10000",
-                "-dname",
-                "CN=Android Debug,O=Android,C=US",
-            },
-        });
-        defer {
-            gpa.free(kgen.stdout);
-            gpa.free(kgen.stderr);
-        }
-        if (!kgen.term.success()) {
-            return .{
-                .success = false,
-                .output = try java_tc.joinOutput(gpa, kgen.stdout, kgen.stderr),
-            };
+        // A build that signs several APKs reaches this once per APK.
+        if (!fs_util.fileExists(io, ks_path)) {
+            if (build_metrics) |m| m.recordProcessSpawn();
+            const kgen = try std.process.run(gpa, io, .{
+                .argv = &.{
+                    opts.keytool_path,
+                    "-genkeypair",
+                    "-v",
+                    "-keystore",
+                    ks_path,
+                    "-storepass",
+                    "android",
+                    "-alias",
+                    "androiddebugkey",
+                    "-keypass",
+                    "android",
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                    "-validity",
+                    "10000",
+                    "-dname",
+                    "CN=Android Debug,O=Android,C=US",
+                },
+            });
+            defer {
+                gpa.free(kgen.stdout);
+                gpa.free(kgen.stderr);
+            }
+            if (!kgen.term.success()) {
+                return .{
+                    .success = false,
+                    .output = try java_tc.joinOutput(gpa, kgen.stdout, kgen.stderr),
+                };
+            }
         }
     }
 
@@ -971,4 +1034,19 @@ test "resource directories are packaged and their service files merged" {
     const apk = try fs_util.readFileAlloc(a, io, out, 1 << 20);
     try testing.expect(std.mem.indexOf(u8, apk, "p.One\np.Two\n") != null);
     try testing.expect(std.mem.indexOf(u8, apk, "config.properties") != null);
+}
+
+test "packaging patterns follow Ant rules" {
+    const t = std.testing;
+    try t.expect(antMatch("**/libc++_shared.so", "lib/arm64-v8a/libc++_shared.so"));
+    try t.expect(antMatch("**/libc++_shared.so", "libc++_shared.so"));
+    try t.expect(antMatch("lib/*/libjsc.so", "lib/x86/libjsc.so"));
+    try t.expect(!antMatch("lib/*/libjsc.so", "lib/x86/deep/libjsc.so"));
+    try t.expect(antMatch("/META-INF/{AL2.0,LGPL2.1}", "META-INF/AL2.0"));
+    try t.expect(antMatch("/META-INF/{AL2.0,LGPL2.1}", "META-INF/LGPL2.1"));
+    try t.expect(!antMatch("/META-INF/{AL2.0,LGPL2.1}", "META-INF/LICENSE"));
+    try t.expect(antMatch("META-INF/**", "META-INF/a/b.txt"));
+    try t.expect(antMatch("META-INF/LICENSE*", "META-INF/LICENSE.md"));
+    try t.expect(antMatch("**/*.kotlin_module", "META-INF/x.kotlin_module"));
+    try t.expect(!antMatch("**/*.kotlin_module", "META-INF/x.txt"));
 }

@@ -59,8 +59,14 @@ pub fn sha256FileWithSize(io: Io, file_path: []const u8) !FileHashResult {
 pub const Hasher = struct {
     inner: Sha256,
 
+    /// Identifies the running Eldrag build. Set once at startup, before any thread starts, and
+    /// folded into every key, so results cached by another build are never reused after an upgrade.
+    pub var build_salt: ?HexDigest = null;
+
     pub fn init() Hasher {
-        return .{ .inner = Sha256.init(.{}) };
+        var h: Hasher = .{ .inner = Sha256.init(.{}) };
+        if (build_salt) |s| h.inner.update(&s);
+        return h;
     }
 
     pub fn updateRaw(self: *Hasher, bytes: []const u8) void {
@@ -98,6 +104,17 @@ pub const Hasher = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 };
+
+test "the build salt changes every key" {
+    var a = Hasher.init();
+    a.updateTag("x");
+    const unsalted = a.finalHex();
+    Hasher.build_salt = sha256Bytes("another build");
+    defer Hasher.build_salt = null;
+    var b = Hasher.init();
+    b.updateTag("x");
+    try std.testing.expect(!std.mem.eql(u8, &unsalted, &b.finalHex()));
+}
 
 test "sha256Bytes matches known test vector" {
     const empty_hex = sha256Bytes("");

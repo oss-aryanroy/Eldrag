@@ -43,6 +43,7 @@ const CliConfig = struct {
     command: Command = .build,
     cache_sub: CacheSubcommand = .stats,
     project_dir: []const u8 = ".",
+    eldrag_home: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     cache_max_bytes: ?u64 = null,
     jobs: usize = 0,
@@ -60,8 +61,7 @@ const CliConfig = struct {
     verbose: bool = false,
     quiet: bool = false,
     native_only: bool = false,
-    storage_mode: eldrag.ephemeral.StorageMode = .ephemeral,
-    storage_mode_given: bool = false,
+    storage_mode: eldrag.ephemeral.StorageMode = .persistent_cas,
     abis_csv: ?[]const u8 = null,
     output_path: ?[]const u8 = null,
     release_build: bool = false,
@@ -133,6 +133,12 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cfg.jobs = try std.fmt.parseInt(usize, args[i], 10);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-g") or std.mem.eql(u8, arg, "--eldrag-home")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cfg.eldrag_home = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--cache-dir")) {
@@ -233,17 +239,14 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
         }
         if (std.mem.eql(u8, arg, "--ephemeral")) {
             cfg.storage_mode = .ephemeral;
-            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--keep-deps")) {
             cfg.storage_mode = .keep_deps;
-            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--persistent-cache")) {
             cfg.storage_mode = .persistent_cas;
-            cfg.storage_mode_given = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--abi")) {
@@ -457,6 +460,8 @@ fn runCli(init: std.process.Init) !u8 {
         else => {},
     }
 
+    setBuildSalt(gpa, io);
+
     const cache_dir = try resolveCacheDir(gpa, &cfg, init.environ_map);
     defer gpa.free(cache_dir);
 
@@ -477,7 +482,7 @@ fn runCli(init: std.process.Init) !u8 {
     var diags = diagnostics.DiagnosticBag.init(gpa);
     defer diags.deinit();
 
-    var ws = manifest.loadWorkspace(gpa, io, cfg.project_dir, &diags) catch |err| {
+    var ws = manifest.loadWorkspace(gpa, io, cfg.project_dir, &diags, init.environ_map) catch |err| {
         try diags.writeAll(stderr);
         try stderr.flush();
         return if (err == error.NoBuildFileFound) 1 else err;
@@ -489,8 +494,6 @@ fn runCli(init: std.process.Init) !u8 {
     defer eldrag.deps.resolver.repo_auth = &.{};
     eldrag.deps.resolver.repo_auth = try repositoryAuth(auth_arena.allocator(), io, init.environ_map, &ws, stderr);
     const remote_cache = try remoteCache(auth_arena.allocator(), io, init.environ_map, &ws, &cfg);
-    // Asking for a remote cache asks for caching.
-    if (remote_cache != null and !cfg.storage_mode_given) cfg.storage_mode = .persistent_cas;
     try stderr.flush();
 
     var compat_report = try gradle_bridge.analyzeWorkspaceCompatibility(gpa, &ws);
@@ -542,12 +545,26 @@ fn runCli(init: std.process.Init) !u8 {
         var cas_opt: ?cas_mod.CacheStore = if (cfg.storage_mode != .ephemeral) blk: {
             var c = try cas_mod.CacheStore.init(gpa, io, cache_dir, cfg.cache_max_bytes);
             c.setMetrics(&build_metrics);
-            c.remote = remote_cache;
             break :blk c;
         } else null;
         defer if (cas_opt) |*c| c.deinit();
 
         const cas_ptr: ?*cas_mod.CacheStore = if (cas_opt) |*c| c else null;
+
+        // Task results live with the project, so the dependency cache holds only what other projects can share.
+        const app_dir = try planner.appDir(gpa, ws.root_dir);
+        defer gpa.free(app_dir);
+        var app_cas_opt: ?cas_mod.CacheStore = if (cfg.storage_mode == .persistent_cas) blk: {
+            const dir = try fs_util.path.join(gpa, &.{ app_dir, "cache" });
+            defer gpa.free(dir);
+            var c = try cas_mod.CacheStore.init(gpa, io, dir, cfg.cache_max_bytes);
+            c.setMetrics(&build_metrics);
+            c.remote = remote_cache;
+            break :blk c;
+        } else null;
+        defer if (app_cas_opt) |*c| c.deinit();
+        const app_cas_ptr: ?*cas_mod.CacheStore = if (app_cas_opt) |*c| c else null;
+
         var toolchains = try iface.ToolchainRegistry.discoverJava(gpa, io, init.environ_map, &build_metrics, cas_ptr);
         defer toolchains.deinit();
 
@@ -625,6 +642,7 @@ fn runCli(init: std.process.Init) !u8 {
                 stdout,
                 .{
                     .storage_mode = cfg.storage_mode,
+                    .app_cas = app_cas_ptr,
                     .build_type = b.ref.build_type,
                     .flavors = b.ref.flavors,
                     .abis = if (abi_list.items.len > 0) abi_list.items else null,
@@ -678,7 +696,7 @@ fn runCli(init: std.process.Init) !u8 {
         eldrag.progress.stop();
 
         build_metrics.storage_mode = cfg.storage_mode.label();
-        build_metrics.persistent_disk_bytes = if (cas_ptr) |cp| cp.stats().total_bytes else 0;
+        build_metrics.persistent_disk_bytes = (if (cas_ptr) |cp| cp.stats().total_bytes else 0) + (if (app_cas_ptr) |ap| ap.stats().total_bytes else 0);
         build_metrics.finish();
         if (!cfg.quiet) {
             try printBuildSuccessful(stdout, build_metrics.wallDurationMs(), "native Android, {s}", .{cfg.storage_mode.label()});
@@ -701,15 +719,17 @@ fn runCli(init: std.process.Init) !u8 {
     var cas = try cas_mod.CacheStore.init(gpa, io, cache_dir, cfg.cache_max_bytes);
     defer cas.deinit();
     cas.setMetrics(&build_metrics);
-    cas.remote = remote_cache;
 
-    const stat_path = if (compat_report.overall == .full_native)
-        try fs_util.path.join(gpa, &.{ ws.root_dir, ".eldrag", "stat-cache.json" })
-    else blk: {
-        const ext_dir = try gradle_bridge.workspaceExternalStateDirAlloc(gpa, cas.root_dir, ws.root_dir);
-        defer gpa.free(ext_dir);
-        break :blk try fs_util.path.join(gpa, &.{ ext_dir, "stat-cache.json" });
-    };
+    const app_dir = try planner.appDir(gpa, ws.root_dir);
+    defer gpa.free(app_dir);
+    const app_cache_dir = try fs_util.path.join(gpa, &.{ app_dir, "cache" });
+    defer gpa.free(app_cache_dir);
+    var app_cas = try cas_mod.CacheStore.init(gpa, io, app_cache_dir, cfg.cache_max_bytes);
+    defer app_cas.deinit();
+    app_cas.setMetrics(&build_metrics);
+    app_cas.remote = remote_cache;
+
+    const stat_path = try fs_util.path.join(gpa, &.{ app_dir, "stat-cache.json" });
     defer gpa.free(stat_path);
     var stat_cache = try fp.StatCache.load(gpa, io, stat_path);
     defer {
@@ -846,6 +866,7 @@ fn runCli(init: std.process.Init) !u8 {
         io,
         &ws,
         &cas,
+        &app_cas,
         &stat_cache,
         &toolchains,
         &build_metrics,
@@ -1409,11 +1430,27 @@ test "task names pick variants" {
     try testing.expectEqualStrings(":app:publish", (try planAndroidBuilds(a, plain, &.{":app:publish"}, false)).unsupported);
 }
 
+/// Eldrag's user directory, the counterpart of ~/.gradle: dependency cache, downloaded tools, the installed binary.
+fn resolveEldragHome(gpa: Allocator, cfg: *const CliConfig, env_map: *const std.process.Environ.Map) ![]u8 {
+    if (cfg.eldrag_home) |h| return gpa.dupe(u8, h);
+    if (env_map.get("ELDRAG_HOME")) |h| return gpa.dupe(u8, h);
+    if (env_map.get("HOME")) |home| return fs_util.path.join(gpa, &.{ home, ".eldrag" });
+    return gpa.dupe(u8, ".eldrag-home");
+}
+
 fn resolveCacheDir(gpa: Allocator, cfg: *const CliConfig, env_map: *const std.process.Environ.Map) ![]u8 {
     if (cfg.cache_dir) |cd| return gpa.dupe(u8, cd);
     if (env_map.get("ELDRAG_CACHE_DIR")) |ecd| return gpa.dupe(u8, ecd);
-    if (env_map.get("HOME")) |home| return fs_util.path.join(gpa, &.{ home, ".eldrag", "cache" });
-    return gpa.dupe(u8, ".eldrag-cache");
+    const home = try resolveEldragHome(gpa, cfg, env_map);
+    defer gpa.free(home);
+    return fs_util.path.join(gpa, &.{ home, "cache" });
+}
+
+/// Cached results depend on the Eldrag that produced them, so the running binary is part of every key.
+fn setBuildSalt(gpa: Allocator, io: Io) void {
+    const exe = std.process.executablePathAlloc(io, gpa) catch return;
+    defer gpa.free(exe);
+    eldrag.hash.Hasher.build_salt = eldrag.hash.sha256File(io, exe) catch return;
 }
 
 fn resolveLocalM2Dir(gpa: Allocator, env_map: *const std.process.Environ.Map) !?[]u8 {
@@ -1449,7 +1486,8 @@ fn writeHelp(w: *Io.Writer) !void {
         \\OPTIONS:
         \\  -p, --project-dir <dir>        Project root directory (default: .)
         \\  -j, --jobs <N>                 Max parallel task workers (default: CPU count)
-        \\      --cache-dir <dir>          CAS cache directory (default: ~/.eldrag/cache)
+        \\  -g, --eldrag-home <dir>        Eldrag user directory (default: ~/.eldrag, or $ELDRAG_HOME)
+        \\      --cache-dir <dir>          Dependency cache directory (default: <eldrag-home>/cache)
         \\      --cache-max-bytes <size>   Max cache size (e.g. 512M, 2G)
         \\      --no-cache                 Disable build cache reads
         \\      --rerun-tasks              Force re-execution of all selected tasks
@@ -1461,9 +1499,9 @@ fn writeHelp(w: *Io.Writer) !void {
         \\      --metrics-json <path>      Export build metrics report as JSON
         \\      --continue                 Continue building unrelated tasks on failure
         \\      --native-only              Refuse Tier 2/3 ephemeral Gradle bridge fallback
-        \\      --ephemeral                Use-and-throw mode (default: 0 persistent cache, 0 intermediates)
-        \\      --keep-deps                Retain only raw Maven downloads in CAS, discard intermediates
-        \\      --persistent-cache         Enable full persistent CAS action cache
+        \\      --ephemeral                Keep nothing between runs: no cache, no intermediates
+        \\      --keep-deps                Keep only downloaded dependencies, discard task results
+        \\      --persistent-cache         Keep task results in <project>/build/eldrag (the default)
         \\      --remote-cache <url>       Share action results over HTTP (also read from settings buildCache)
         \\      --remote-cache-push        Upload results to the remote cache, not just read them
         \\      --tests <pattern>          Run only matching test classes or methods (repeatable)
@@ -1490,6 +1528,41 @@ fn writeHelp(w: *Io.Writer) !void {
         \\  -q, --quiet                    Suppress normal build output
         \\
     );
+}
+
+test "task results are kept unless --ephemeral is given" {
+    const gpa = std.testing.allocator;
+    var plain = try parseCliArgs(gpa, &.{ "eldrag", "assembleDebug" });
+    defer plain.deinit(gpa);
+    try std.testing.expectEqual(eldrag.ephemeral.StorageMode.persistent_cas, plain.storage_mode);
+    var off = try parseCliArgs(gpa, &.{ "eldrag", "--ephemeral", "assembleDebug" });
+    defer off.deinit(gpa);
+    try std.testing.expectEqual(eldrag.ephemeral.StorageMode.ephemeral, off.storage_mode);
+}
+
+test "the dependency cache lives in the Eldrag home unless told otherwise" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("HOME", "/home/u");
+    var cfg: CliConfig = .{};
+
+    const Case = struct {
+        fn check(c: *const CliConfig, e: *const std.process.Environ.Map, want: []const u8) !void {
+            const got = try resolveCacheDir(std.testing.allocator, c, e);
+            defer std.testing.allocator.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    };
+    try Case.check(&cfg, &env, "/home/u/.eldrag/cache");
+    try env.put("ELDRAG_HOME", "/opt/eh");
+    try Case.check(&cfg, &env, "/opt/eh/cache");
+    cfg.eldrag_home = "/flag-home";
+    try Case.check(&cfg, &env, "/flag-home/cache");
+    try env.put("ELDRAG_CACHE_DIR", "/env-cache");
+    try Case.check(&cfg, &env, "/env-cache");
+    cfg.cache_dir = "/flag-cache";
+    try Case.check(&cfg, &env, "/flag-cache");
 }
 
 test "parseCliArgs parses commands, flags, cache subcommands, and run passthrough args" {

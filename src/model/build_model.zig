@@ -279,6 +279,8 @@ pub const DependencyDecl = struct {
     target: DependencyTarget,
     /// `free` in `freeImplementation`: only variants with that flavor or build type get it.
     variant: ?[]const u8 = null,
+    /// Declared inside `if (...) { }`: only used while the condition holds.
+    condition: ?*const Condition = null,
 };
 
 pub const JavaConfig = struct {
@@ -335,6 +337,24 @@ pub const ValueRef = struct {
     fallback: ?*const ValueRef = null,
 };
 
+/// An `if (...)` around dependencies. It is evaluated once the workspace is loaded; its only inputs are
+/// Gradle properties and the environment, so anything else in a condition is left unsupported at parse time.
+pub const Condition = union(enum) {
+    always: bool,
+    /// Groovy truth of a string: set and not empty.
+    truthy: ValueRef,
+    /// `String.toBoolean()`.
+    to_bool: ValueRef,
+    /// `hasProperty("k")`.
+    has_property: []const u8,
+    /// `x != null`.
+    present: ValueRef,
+    equals: [2]ValueRef,
+    not: *const Condition,
+    both: [2]*const Condition,
+    either: [2]*const Condition,
+};
+
 /// One `signingConfigs` entry. Left out of `inspect --json`, since a script may hold literal passwords.
 pub const SigningConfig = struct {
     name: []const u8,
@@ -367,6 +387,9 @@ pub const Overlay = struct {
     build_config_fields: []const BuildConfigEntry = &.{},
     /// `missingDimensionStrategy`: dimension and the library flavor to take, in order of preference.
     missing_dimensions: []const KeyValPair = &.{},
+    /// `firebaseCrashlytics { mappingFileUploadEnabled / nativeSymbolUploadEnabled }`
+    crashlytics_mapping_upload: ?bool = null,
+    crashlytics_native_symbols: ?bool = null,
 
     /// `over` wins; lists are appended.
     pub fn merge(self: Overlay, a: Allocator, over: Overlay) !Overlay {
@@ -405,6 +428,12 @@ pub fn mergeOverlays(a: Allocator, list: []const Overlay, more: []const Overlay)
     return out.items;
 }
 
+/// `splits { abi { } }`: one APK per ABI, plus a universal one when asked for.
+pub const AbiSplits = struct {
+    abis: []const []const u8,
+    universal: bool = false,
+};
+
 pub const AndroidConfig = struct {
     namespace: ?[]const u8 = null,
     application_id: ?[]const u8 = null,
@@ -425,6 +454,11 @@ pub const AndroidConfig = struct {
     ksp_args: []const KeyValPair = &.{},
     cmake_path: ?[]const u8 = null,
     abi_filters: []const []const u8 = &.{},
+    abi_splits: ?AbiSplits = null,
+    crashlytics_mapping_upload: ?bool = null,
+    crashlytics_native_symbols: ?bool = null,
+    /// `packaging { jniLibs.excludes / resources.excludes }`: globs over archive paths.
+    packaging_excludes: []const []const u8 = &.{},
     compose_enabled: bool = false,
     build_config_enabled: bool = false,
     prefab_enabled: bool = false,
@@ -644,6 +678,12 @@ pub const ProjectConfig = struct {
             for (self.android.abi_filters) |x| try merged.append(alloc, x);
             for (patch.android.abi_filters) |x| try merged.append(alloc, x);
             self.android.abi_filters = try merged.toOwnedSlice(alloc);
+        }
+        if (patch.android.abi_splits) |s| self.android.abi_splits = s;
+        if (patch.android.crashlytics_mapping_upload) |b| self.android.crashlytics_mapping_upload = b;
+        if (patch.android.crashlytics_native_symbols) |b| self.android.crashlytics_native_symbols = b;
+        if (patch.android.packaging_excludes.len > 0) {
+            self.android.packaging_excludes = try std.mem.concat(alloc, []const u8, &.{ self.android.packaging_excludes, patch.android.packaging_excludes });
         }
         if (patch.android.manifest_placeholders.len > 0) {
             var merged: std.ArrayList(KeyValPair) = .empty;

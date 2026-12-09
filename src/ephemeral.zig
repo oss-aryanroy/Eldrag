@@ -6,12 +6,12 @@ const fs_util = @import("fs_util.zig");
 
 /// Controls how build inputs, downloads, and intermediates are retained on disk.
 pub const StorageMode = enum {
-    /// Use-and-throw default: 0 bytes written to ~/.eldrag/cache, 0 build/intermediates left behind.
+    /// Use-and-throw: 0 bytes written to ~/.eldrag/cache, 0 build/intermediates left behind.
     ephemeral,
     /// Throws away 100% of build intermediates/transforms/APK copies immediately,
     /// retaining only raw downloaded Maven JARs/AARs/POMs in the bounded cache.
     keep_deps,
-    /// Full persistent CAS + stat-cache for incremental repeat builds.
+    /// The default. Task results in the project's build folder, downloads in ~/.eldrag/cache.
     persistent_cas,
 
     pub fn label(self: StorageMode) []const u8 {

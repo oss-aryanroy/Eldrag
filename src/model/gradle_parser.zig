@@ -746,6 +746,15 @@ fn parseBlockBody(
             continue;
         }
 
+        // `rootProject.allprojects { repositories { ... } }` in a module: the module gets those repositories.
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "rootProject") and p.peekAt(1).kind == .dot and p.peekAt(3).kind == .lbrace and
+            (std.mem.eql(u8, p.peekAt(2).text, "allprojects") or std.mem.eql(u8, p.peekAt(2).text, "subprojects")))
+        {
+            for (0..4) |_| _ = p.next();
+            try parseBlockBody(p, target, null, true);
+            continue;
+        }
+
         // Unrecognized statement -> record Tier 2 compatibility diagnostic and skip cleanly
         const msg = try std.fmt.allocPrint(p.alloc, "imperative/unsupported Gradle DSL construct '{s}'", .{tok.text});
         try p.recordCompatIssue(
@@ -1309,7 +1318,275 @@ fn appendUniqueRepo(alloc: Allocator, repos: *std.ArrayList(model.RepoSpec), r: 
     try repos.append(alloc, r);
 }
 
-fn parseDependenciesBlock(p: *Parser, target: *model.ProjectPatch) !void {
+/// `if (cond) { ... } else if (cond) { ... } else { ... }` around dependencies. The `if` is already read.
+/// Each branch's dependencies carry the condition under which they apply. A condition that depends on
+/// anything but properties and the environment is not read: its branch is skipped with a warning.
+fn parseConditionalDependencies(p: *Parser, target: *model.ProjectPatch, at: Token, outer: ?*const model.Condition) Allocator.Error!void {
+    const cond = if (takeParenRun(p)) |run| try parseCondition(p, run) else null;
+    const then_cond = if (cond) |c| try allOf(p, outer, c) else null;
+    try parseBranch(p, target, at, then_cond);
+
+    p.skipSeps();
+    if (!(p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "else"))) return;
+    _ = p.next();
+    const else_cond = if (cond) |c| try allOf(p, outer, try notOf(p, c)) else null;
+    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "if")) {
+        const tok = p.next();
+        // An unreadable condition leaves nothing to chain the next branch to.
+        if (else_cond == null) {
+            if (takeParenRun(p) != null) try parseBranch(p, target, tok, null);
+            p.skipSeps();
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "else")) {
+                _ = p.next();
+                try parseBranch(p, target, tok, null);
+            }
+            return;
+        }
+        return parseConditionalDependencies(p, target, tok, else_cond);
+    }
+    try parseBranch(p, target, at, else_cond);
+}
+
+/// The dependencies of one branch, tagged with `cond`; with no `cond` the branch is skipped and reported.
+fn parseBranch(p: *Parser, target: *model.ProjectPatch, at: Token, cond: ?*const model.Condition) Allocator.Error!void {
+    if (cond == null) {
+        p.skipBalanced(.lbrace, .rbrace);
+        try p.recordCompatIssue(at, "COMPAT_DEP_COND", "dependencies under a condition other than a property or environment variable are not read", "move them out of the condition, or build through the Gradle bridge");
+        return;
+    }
+    const before = target.dependencies.items.len;
+    try parseDependenciesBlock(p, target);
+    for (target.dependencies.items[before..]) |*d| d.condition = try allOf(p, d.condition, cond.?);
+}
+
+fn allOf(p: *Parser, a: ?*const model.Condition, b: *const model.Condition) !*const model.Condition {
+    const first = a orelse return b;
+    const out = try p.alloc.create(model.Condition);
+    out.* = .{ .both = .{ first, b } };
+    return out;
+}
+
+fn notOf(p: *Parser, c: *const model.Condition) !*const model.Condition {
+    const out = try p.alloc.create(model.Condition);
+    out.* = .{ .not = c };
+    return out;
+}
+
+/// The tokens between the parentheses that follow, which are consumed.
+fn takeParenRun(p: *Parser) ?[]const Token {
+    if (p.peek().kind != .lparen) return null;
+    _ = p.next();
+    const start = p.idx;
+    var depth: usize = 1;
+    while (p.peek().kind != .eof) {
+        const t = p.next();
+        if (t.kind == .lparen) {
+            depth += 1;
+        } else if (t.kind == .rparen) {
+            depth -= 1;
+            if (depth == 0) return p.tokens[start .. p.idx - 1];
+        }
+    }
+    return null;
+}
+
+/// null when the condition uses anything beyond `!`, `&&`, `||`, `==`, `!=`, `true`/`false`, `hasProperty`,
+/// `toBoolean` and values that `valueRef` reads.
+fn parseCondition(p: *Parser, run: []const Token) !?*const model.Condition {
+    var toks: std.ArrayList(Token) = .empty;
+    for (run) |t| if (t.kind != .newline) try toks.append(p.alloc, t);
+    var cp: CondParser = .{ .p = p, .t = toks.items };
+    const c = (try cp.parseOr()) orelse return null;
+    return if (cp.i == cp.t.len) c else null;
+}
+
+const Operand = union(enum) { cond: *const model.Condition, value: model.ValueRef, null_literal };
+
+const CondParser = struct {
+    p: *Parser,
+    t: []const Token,
+    i: usize = 0,
+
+    fn opAt(self: *const CondParser, i: usize) ?[]const u8 {
+        if (i + 1 >= self.t.len) return null;
+        const a = self.t[i];
+        const b = self.t[i + 1];
+        if (a.kind == .other and b.kind == .other and a.text[0] == '&' and b.text[0] == '&') return "&&";
+        if (a.kind == .other and b.kind == .other and a.text[0] == '|' and b.text[0] == '|') return "||";
+        if (a.kind == .eq and b.kind == .eq) return "==";
+        if (a.kind == .other and a.text[0] == '!' and b.kind == .eq) return "!=";
+        return null;
+    }
+
+    fn parseOr(self: *CondParser) Allocator.Error!?*const model.Condition {
+        var left = (try self.parseAnd()) orelse return null;
+        while (self.opAt(self.i)) |op| {
+            if (!std.mem.eql(u8, op, "||")) break;
+            self.i += 2;
+            const right = (try self.parseAnd()) orelse return null;
+            const out = try self.p.alloc.create(model.Condition);
+            out.* = .{ .either = .{ left, right } };
+            left = out;
+        }
+        return left;
+    }
+
+    fn parseAnd(self: *CondParser) Allocator.Error!?*const model.Condition {
+        var left = (try self.parseUnary()) orelse return null;
+        while (self.opAt(self.i)) |op| {
+            if (!std.mem.eql(u8, op, "&&")) break;
+            self.i += 2;
+            const right = (try self.parseUnary()) orelse return null;
+            const out = try self.p.alloc.create(model.Condition);
+            out.* = .{ .both = .{ left, right } };
+            left = out;
+        }
+        return left;
+    }
+
+    fn parseUnary(self: *CondParser) Allocator.Error!?*const model.Condition {
+        if (self.i < self.t.len and self.t[self.i].kind == .other and self.t[self.i].text[0] == '!' and self.opAt(self.i) == null) {
+            self.i += 1;
+            return notOf(self.p, (try self.parseUnary()) orelse return null);
+        }
+        const left = (try self.parseAtom()) orelse return null;
+        const op = self.opAt(self.i) orelse return self.asCondition(left);
+        if (!std.mem.eql(u8, op, "==") and !std.mem.eql(u8, op, "!=")) return self.asCondition(left);
+        self.i += 2;
+        const right = (try self.parseAtom()) orelse return null;
+        const equal: ?*const model.Condition = switch (left) {
+            .value => |l| switch (right) {
+                .null_literal => blk: {
+                    const out = try self.p.alloc.create(model.Condition);
+                    out.* = .{ .present = l };
+                    break :blk try notOf(self.p, out);
+                },
+                .value => |r| blk: {
+                    const out = try self.p.alloc.create(model.Condition);
+                    out.* = .{ .equals = .{ l, r } };
+                    break :blk out;
+                },
+                .cond => null,
+            },
+            // `x.toBoolean() == true`
+            .cond => |l| switch (right) {
+                .cond => |r| if (r.* == .always) (if (r.always) l else try notOf(self.p, l)) else null,
+                else => null,
+            },
+            .null_literal => null,
+        };
+        const e = equal orelse return null;
+        return if (std.mem.eql(u8, op, "!=")) try notOf(self.p, e) else e;
+    }
+
+    fn asCondition(self: *CondParser, o: Operand) !?*const model.Condition {
+        switch (o) {
+            .cond => |c| return c,
+            .value => |v| {
+                const out = try self.p.alloc.create(model.Condition);
+                out.* = .{ .truthy = v };
+                return out;
+            },
+            .null_literal => return null,
+        }
+    }
+
+    fn parseAtom(self: *CondParser) Allocator.Error!?Operand {
+        if (self.i >= self.t.len) return null;
+        if (self.t[self.i].kind == .lparen) {
+            self.i += 1;
+            const inner = (try self.parseOr()) orelse return null;
+            if (self.i >= self.t.len or self.t[self.i].kind != .rparen) return null;
+            self.i += 1;
+            return .{ .cond = inner };
+        }
+        const start = self.i;
+        var depth: usize = 0;
+        while (self.i < self.t.len) : (self.i += 1) {
+            const k = self.t[self.i].kind;
+            if (k == .lparen or k == .lbracket) {
+                depth += 1;
+            } else if (k == .rparen or k == .rbracket) {
+                if (depth == 0) break;
+                depth -= 1;
+            } else if (depth == 0 and self.opAt(self.i) != null) break;
+        }
+        return self.operand(self.t[start..self.i]);
+    }
+
+    fn operand(self: *CondParser, r: []const Token) !?Operand {
+        if (r.len == 0) return null;
+        const p = self.p;
+        if (r.len == 1 and r[0].kind == .ident) {
+            const name = r[0].text;
+            const lit = std.mem.eql(u8, name, "true");
+            if (lit or std.mem.eql(u8, name, "false")) {
+                const out = try p.alloc.create(model.Condition);
+                out.* = .{ .always = lit };
+                return .{ .cond = out };
+            }
+            if (std.mem.eql(u8, name, "null")) return .null_literal;
+            // A variable the script sets is not a Gradle property: read its literal, or give up.
+            if (scriptVariable(p.tokens, name)) |decl| {
+                const v = decl orelse return null;
+                return .{ .value = .{ .from = .literal, .key = v } };
+            }
+        }
+        // `x.toBoolean()`, `x?.toBoolean()` and `x.toBoolean`
+        const last = r[r.len - 1];
+        var base: ?[]const Token = null;
+        if (last.kind == .ident and std.mem.eql(u8, last.text, "toBoolean") and r.len >= 2) base = r[0 .. r.len - 2];
+        if (r.len >= 4 and last.kind == .rparen and r[r.len - 2].kind == .lparen and std.mem.eql(u8, r[r.len - 3].text, "toBoolean")) base = r[0 .. r.len - 4];
+        if (base) |b| {
+            const trimmed = if (b.len > 0 and std.mem.eql(u8, b[b.len - 1].text, "?")) b[0 .. b.len - 1] else b;
+            const ref = (try self.valueOf(trimmed)) orelse return null;
+            const out = try p.alloc.create(model.Condition);
+            out.* = .{ .to_bool = ref };
+            return .{ .cond = out };
+        }
+        // `hasProperty("k")`
+        if (r.len >= 4 and last.kind == .rparen and r[r.len - 2].kind == .string and r[r.len - 3].kind == .lparen and
+            std.mem.eql(u8, r[r.len - 4].text, "hasProperty"))
+        {
+            const out = try p.alloc.create(model.Condition);
+            out.* = .{ .has_property = try p.alloc.dupe(u8, r[r.len - 2].text) };
+            return .{ .cond = out };
+        }
+        return if (try self.valueOf(r)) |v| .{ .value = v } else null;
+    }
+
+    fn valueOf(self: *CondParser, r: []const Token) !?model.ValueRef {
+        if (r.len == 1 and r[0].kind == .ident) {
+            if (scriptVariable(self.p.tokens, r[0].text)) |decl| return .{ .from = .literal, .key = decl orelse return null };
+        }
+        return valueRef(self.p, r);
+    }
+};
+
+/// Whether the script itself sets `name` (`def x = ...`, `val x = ...`, `x = ...`, inside `ext { }`).
+/// null: it does not, so `name` is a Gradle property. Otherwise its literal value, or null inside when
+/// it is anything but a string, number or boolean.
+fn scriptVariable(tokens: []const Token, name: []const u8) ??[]const u8 {
+    for (tokens, 0..) |t, i| {
+        if (t.kind != .ident or !std.mem.eql(u8, t.text, name) or i + 1 >= tokens.len) continue;
+        const declared = i > 0 and tokens[i - 1].kind == .ident and
+            (std.mem.eql(u8, tokens[i - 1].text, "def") or std.mem.eql(u8, tokens[i - 1].text, "val") or std.mem.eql(u8, tokens[i - 1].text, "var"));
+        const assigned = tokens[i + 1].kind == .eq and !(i + 2 < tokens.len and tokens[i + 2].kind == .eq);
+        if (!declared and !assigned) continue;
+        const rhs_at: usize = if (tokens[i + 1].kind == .eq) i + 2 else i + 1;
+        if (rhs_at < tokens.len) {
+            const rhs = tokens[rhs_at];
+            const ends = rhs_at + 1 >= tokens.len or tokens[rhs_at + 1].kind == .newline or tokens[rhs_at + 1].kind == .semi or tokens[rhs_at + 1].kind == .rbrace;
+            if (ends and (rhs.kind == .string or rhs.kind == .number or (rhs.kind == .ident and (std.mem.eql(u8, rhs.text, "true") or std.mem.eql(u8, rhs.text, "false"))))) {
+                return rhs.text;
+            }
+        }
+        return @as(?[]const u8, null);
+    }
+    return null;
+}
+
+fn parseDependenciesBlock(p: *Parser, target: *model.ProjectPatch) Allocator.Error!void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
         return;
@@ -1326,14 +1603,7 @@ fn parseDependenciesBlock(p: *Parser, target: *model.ProjectPatch) !void {
 
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "if")) {
             _ = p.next();
-            if (p.peek().kind == .lparen) p.skipBalanced(.lparen, .rparen);
-            p.skipBalanced(.lbrace, .rbrace);
-            p.skipSeps();
-            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "else")) {
-                _ = p.next();
-                p.skipBalanced(.lbrace, .rbrace);
-            }
-            try p.recordCompatIssue(tok, "COMPAT_DEP_COND", "conditional dependencies (if/else) are not read", "resolved dynamically by Tier 2/3 Gradle bridge");
+            try parseConditionalDependencies(p, target, tok, null);
             continue;
         }
 
@@ -2502,6 +2772,19 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
                 android.flavor_dimensions = dims.items;
                 continue;
             }
+            if (std.mem.eql(u8, key, "splits")) {
+                _ = p.next();
+                try parseSplitsBlock(p, android);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "packaging") or std.mem.eql(u8, key, "packagingOptions")) {
+                _ = p.next();
+                var list: std.ArrayList([]const u8) = .empty;
+                try list.appendSlice(p.alloc, android.packaging_excludes);
+                try parsePackagingBlock(p, &list, key);
+                android.packaging_excludes = list.items;
+                continue;
+            }
             if (std.mem.eql(u8, key, "val") or std.mem.eql(u8, key, "def")) {
                 _ = p.next();
                 p.skipUnknownStatement();
@@ -2509,6 +2792,179 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
         }
         try ignoredSetting(p, tok, "android");
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+}
+
+/// `splits { abi { enable true; reset(); include "x86", "arm64-v8a"; universalApk true } }`.
+/// Other kinds of split (density, language) are reported.
+fn parseSplitsBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "abi")) {
+            _ = p.next();
+            try parseAbiSplits(p, android);
+            continue;
+        }
+        try ignoredSetting(p, tok, "splits");
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+}
+
+fn parseAbiSplits(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var enabled = false;
+    var universal = false;
+    var reset = false;
+    var include: std.ArrayList([]const u8) = .empty;
+    var exclude: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind == .ident) {
+            const key = tok.text;
+            const is_enable = std.mem.eql(u8, key, "enable") or std.mem.eql(u8, key, "isEnable");
+            const is_universal = std.mem.eql(u8, key, "universalApk") or std.mem.eql(u8, key, "isUniversalApk");
+            if (is_enable or is_universal) {
+                _ = p.next();
+                var on = false;
+                for (takeStatement(p)) |t| {
+                    if (boolValue(p, t.text)) |b| on = b;
+                }
+                if (is_enable) enabled = on else universal = on;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "reset")) {
+                _ = p.next();
+                _ = takeStatement(p);
+                reset = true;
+                continue;
+            }
+            const is_include = std.mem.eql(u8, key, "include");
+            if (is_include or std.mem.eql(u8, key, "exclude")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (t.kind == .string) try (if (is_include) &include else &exclude).append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+        }
+        try ignoredSetting(p, tok, "splits.abi");
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+    if (!enabled) return;
+    // Every ABI is split out unless `reset()` clears the list.
+    var abis: std.ArrayList([]const u8) = .empty;
+    if (!reset) for ([_][]const u8{ "armeabi-v7a", "arm64-v8a", "x86", "x86_64" }) |a| try abis.append(p.alloc, a);
+    for (include.items) |a| {
+        if (!containsString(abis.items, a)) try abis.append(p.alloc, a);
+    }
+    var kept: usize = 0;
+    for (abis.items) |a| {
+        if (containsString(exclude.items, a)) continue;
+        abis.items[kept] = a;
+        kept += 1;
+    }
+    abis.shrinkRetainingCapacity(kept);
+    android.abi_splits = .{ .abis = abis.items, .universal = universal };
+}
+
+fn containsString(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
+    return false;
+}
+
+/// `packaging { jniLibs { excludes += ... }; resources { excludes += ... } }` and the older `packagingOptions { exclude ... }`.
+/// `excludes` are acted on. `pickFirsts` already matches what the packager does with a duplicate (the first copy wins).
+fn parsePackagingBlock(p: *Parser, excludes: *std.ArrayList([]const u8), scope: []const u8) Allocator.Error!void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind == .ident) {
+            const key = tok.text;
+            const nested = std.mem.eql(u8, key, "jniLibs") or std.mem.eql(u8, key, "resources") or std.mem.eql(u8, key, "dex");
+            if (nested and p.peekAt(1).kind == .lbrace) {
+                _ = p.next();
+                try parsePackagingBlock(p, excludes, key);
+                continue;
+            }
+            // `resources.excludes += "x"`
+            if (nested and p.peekAt(1).kind == .dot) {
+                _ = p.next();
+                _ = p.next();
+                continue;
+            }
+            const is_exclude = std.mem.eql(u8, key, "excludes") or std.mem.eql(u8, key, "exclude");
+            if (is_exclude or std.mem.eql(u8, key, "pickFirsts") or std.mem.eql(u8, key, "pickFirst")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (is_exclude and t.kind == .string) try excludes.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+        }
+        try ignoredSetting(p, tok, scope);
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+}
+
+/// `firebaseCrashlytics { mappingFileUploadEnabled true; nativeSymbolUploadEnabled true }`.
+fn parseCrashlyticsBlock(p: *Parser, mapping: *?bool, native: *?bool) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind == .ident) {
+            const key = tok.text;
+            const is_mapping = std.mem.eql(u8, key, "mappingFileUploadEnabled");
+            if (is_mapping or std.mem.eql(u8, key, "nativeSymbolUploadEnabled")) {
+                _ = p.next();
+                if (try readDottedOrScalarValue(p)) |v| {
+                    if (boolValue(p, v)) |b| (if (is_mapping) mapping else native).* = b;
+                }
+                continue;
+            }
+        }
+        try ignoredSetting(p, tok, "firebaseCrashlytics");
         _ = p.next();
         p.skipUnknownStatement();
     }
@@ -2680,6 +3136,11 @@ fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
             if (std.mem.eql(u8, dt.text, "buildConfigField")) {
                 _ = p.next();
                 try parseBuildConfigField(p, dt, &bc_list);
+                continue;
+            }
+            if (std.mem.eql(u8, dt.text, "firebaseCrashlytics")) {
+                _ = p.next();
+                try parseCrashlyticsBlock(p, &android.crashlytics_mapping_upload, &android.crashlytics_native_symbols);
                 continue;
             }
             if (std.mem.eql(u8, dt.text, "missingDimensionStrategy")) {
@@ -3078,6 +3539,9 @@ fn parseOverlayEntry(p: *Parser, kind: OverlayKind, name: []const u8) !model.Ove
         } else if (std.mem.eql(u8, key, "missingDimensionStrategy")) {
             _ = p.next();
             try parseMissingDimension(p, &missing);
+        } else if (std.mem.eql(u8, key, "firebaseCrashlytics")) {
+            _ = p.next();
+            try parseCrashlyticsBlock(p, &o.crashlytics_mapping_upload, &o.crashlytics_native_symbols);
         } else {
             var buf: [96]u8 = undefined;
             try ignoredSetting(p, tok, std.fmt.bufPrint(&buf, "{s}.{s}", .{ kind.label(), name }) catch kind.label());
@@ -3619,4 +4083,117 @@ test "settings buildCache gives the remote cache, not a bridge fallback" {
 
     const groovy = try parseSettings(arena.allocator(), "buildCache {\n remote(HttpBuildCache) {\n url = 'http://h/c'\n push = true\n }\n}\n", "settings.gradle", &diags);
     try std.testing.expect(groovy.remote_cache.?.push);
+}
+
+test "dependencies under if/else carry their condition, and unreadable conditions are reported" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    const parsed = try parseBuildScript(arena.allocator(),
+        \\dependencies {
+        \\    implementation "g:always:1"
+        \\    if (hermesEnabled.toBoolean()) {
+        \\        implementation "g:hermes:1"
+        \\    } else if (project.hasProperty("jsc") && System.getenv("CI") != null) {
+        \\        implementation "g:jsc:1"
+        \\    } else {
+        \\        implementation "g:other:1"
+        \\    }
+        \\    if (someFunction(foo)) {
+        \\        implementation "g:skipped:1"
+        \\    }
+        \\}
+    , "build.gradle", &diags);
+    const deps = parsed.project_patch.dependencies.items;
+    try testing.expectEqual(@as(usize, 4), deps.len);
+    try testing.expect(deps[0].condition == null);
+    try testing.expectEqualStrings("hermes", deps[1].target.external.artifact);
+    try testing.expect(deps[1].condition.?.* == .to_bool);
+    try testing.expectEqualStrings("jsc", deps[2].target.external.artifact);
+    try testing.expect(deps[2].condition.?.* == .both);
+    try testing.expectEqualStrings("other", deps[3].target.external.artifact);
+    try testing.expect(deps[3].condition.?.* == .both);
+    var skipped: usize = 0;
+    for (parsed.compat_issues.items) |ci| {
+        if (std.mem.eql(u8, ci.code, "COMPAT_DEP_COND")) skipped += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), skipped);
+}
+
+test "splits.abi, packaging and rootProject repositories are read, not ignored" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    const parsed = try parseBuildScript(arena.allocator(),
+        \\android {
+        \\    splits {
+        \\        abi {
+        \\            enable true
+        \\            reset()
+        \\            include "x86", "arm64-v8a"
+        \\            universalApk true
+        \\        }
+        \\    }
+        \\    packaging {
+        \\        jniLibs.pickFirsts += ['**/libc++_shared.so']
+        \\        jniLibs { excludes += ["**/libjsc.so"] }
+        \\        resources { excludes += ['/META-INF/{AL2.0,LGPL2.1}'] }
+        \\    }
+        \\    packagingOptions { exclude 'META-INF/LICENSE' }
+        \\}
+        \\rootProject.allprojects {
+        \\    repositories { google(); mavenCentral() }
+        \\}
+    , "build.gradle", &diags);
+    const sp = parsed.project_patch.android.abi_splits.?;
+    try testing.expectEqual(@as(usize, 2), sp.abis.len);
+    try testing.expectEqualStrings("arm64-v8a", sp.abis[1]);
+    try testing.expect(sp.universal);
+    const ex = parsed.project_patch.android.packaging_excludes;
+    try testing.expectEqual(@as(usize, 3), ex.len);
+    try testing.expectEqualStrings("**/libjsc.so", ex[0]);
+    try testing.expectEqualStrings("META-INF/LICENSE", ex[2]);
+    try testing.expectEqual(@as(usize, 2), parsed.project_patch.repositories.items.len);
+    try testing.expectEqual(@as(usize, 0), parsed.compat_issues.items.len - androidNotices(parsed));
+}
+
+fn androidNotices(parsed: ParsedBuildScript) usize {
+    var n: usize = 0;
+    for (parsed.compat_issues.items) |ci| {
+        if (std.mem.eql(u8, ci.code, "COMPAT_ANDROID")) n += 1;
+    }
+    return n;
+}
+
+test "firebaseCrashlytics switches are read for build types and defaultConfig" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    const parsed = try parseBuildScript(arena.allocator(),
+        \\android {
+        \\    defaultConfig { firebaseCrashlytics { mappingFileUploadEnabled = false } }
+        \\    buildTypes {
+        \\        release {
+        \\            firebaseCrashlytics {
+        \\                nativeSymbolUploadEnabled true
+        \\                unstrippedNativeLibsDir file("x")
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    , "build.gradle", &diags);
+    const android = parsed.project_patch.android;
+    try testing.expectEqual(@as(?bool, false), android.crashlytics_mapping_upload);
+    try testing.expectEqual(@as(?bool, true), android.build_types[0].crashlytics_native_symbols);
+    var ignored: usize = 0;
+    for (parsed.compat_issues.items) |ci| {
+        if (std.mem.eql(u8, ci.code, "IGNORED_SETTING")) ignored += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ignored);
 }

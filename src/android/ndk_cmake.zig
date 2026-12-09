@@ -34,6 +34,8 @@ pub const NdkCmakeOptions = struct {
     abis: []const []const u8,
     scratch_dir: []const u8,
     symbols_out_dir: ?[]const u8 = null,
+    /// Keep a copy of each built library before it is stripped, as `<abi>/<name>.so`, for Crashlytics symbol upload.
+    unstripped_dir: ?[]const u8 = null,
     max_jobs: usize = 0,
 };
 
@@ -466,6 +468,11 @@ fn executeCmakeJob(
         const dst_so = try fs_util.path.join(gpa, &.{ stripped_root, job.abi, so_base });
         defer gpa.free(dst_so);
 
+        if (opts.unstripped_dir) |keep| {
+            const kept = try fs_util.path.join(gpa, &.{ keep, job.abi, so_base });
+            defer gpa.free(kept);
+            try fs_util.copyFileCreatingParents(io, src_so, kept);
+        }
         if (opts.sdk.llvm_strip_path) |strip_bin| {
             try stripSharedLibOrCopy(gpa, io, strip_bin, src_so, dst_so, build_metrics);
         } else {

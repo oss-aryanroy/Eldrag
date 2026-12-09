@@ -62,6 +62,7 @@ pub const android = struct {
     pub const react_native = @import("android/react_native.zig");
     pub const dex = @import("android/dex.zig");
     pub const apk_packager = @import("android/apk_packager.zig");
+    pub const crashlytics = @import("android/crashlytics.zig");
     pub const pipeline = @import("android/pipeline.zig");
 };
 
@@ -116,6 +117,7 @@ test {
     _ = android.react_native;
     _ = android.dex;
     _ = android.apk_packager;
+    _ = android.crashlytics;
     _ = android.pipeline;
     _ = build_planner;
     _ = publish;

@@ -43,6 +43,25 @@ pub fn value(a: Allocator, ctx: Context, ref_opt: ?model.ValueRef) anyerror!?[]c
     return value(a, ctx, if (ref.fallback) |f| f.* else null);
 }
 
+/// Whether a dependency condition holds. A property or variable that is not set is absent, as in Gradle.
+pub fn holds(a: Allocator, ctx: Context, c: *const model.Condition) anyerror!bool {
+    return switch (c.*) {
+        .always => |b| b,
+        .truthy => |r| if (try value(a, ctx, r)) |v| v.len > 0 else false,
+        .to_bool => |r| if (try value(a, ctx, r)) |v| std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), "true") else false,
+        .present => |r| (try value(a, ctx, r)) != null,
+        .has_property => |k| (try value(a, ctx, .{ .from = .gradle_property, .key = k })) != null,
+        .equals => |pair| blk: {
+            const l = (try value(a, ctx, pair[0])) orelse break :blk false;
+            const r = (try value(a, ctx, pair[1])) orelse break :blk false;
+            break :blk std.mem.eql(u8, l, r);
+        },
+        .not => |x| !(try holds(a, ctx, x)),
+        .both => |pair| (try holds(a, ctx, pair[0])) and (try holds(a, ctx, pair[1])),
+        .either => |pair| (try holds(a, ctx, pair[0])) or (try holds(a, ctx, pair[1])),
+    };
+}
+
 fn read(a: Allocator, ctx: Context, ref: model.ValueRef) !?[]const u8 {
     switch (ref.from) {
         .literal => return ref.key,

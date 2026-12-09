@@ -25,6 +25,10 @@ pub const Variant = struct {
     debuggable: bool,
     minify: bool,
     shrink_resources: bool,
+    /// Whether the Crashlytics plugin uploads R8's mapping (it does for a minified variant unless told not to).
+    crashlytics_mapping_upload: bool = false,
+    /// `firebaseCrashlytics { nativeSymbolUploadEnabled }`
+    crashlytics_native_symbols: bool = false,
     /// `debug` or `release`: what to ask libraries for.
     base_type: []const u8,
     application_id: ?[]const u8,
@@ -238,6 +242,8 @@ pub fn resolve(a: Allocator, cfg: model.AndroidConfig, ref: Ref) !Variant {
         .debuggable = debuggable,
         .minify = bt.minify orelse false,
         .shrink_resources = bt.shrink_resources orelse false,
+        .crashlytics_mapping_upload = both.crashlytics_mapping_upload orelse cfg.crashlytics_mapping_upload orelse (bt.minify orelse false),
+        .crashlytics_native_symbols = both.crashlytics_native_symbols orelse cfg.crashlytics_native_symbols orelse false,
         .base_type = if (std.mem.eql(u8, ref.build_type, "debug") or std.mem.eql(u8, ref.build_type, "release"))
             ref.build_type
         else
@@ -294,6 +300,25 @@ test "flavors and build types combine the way Gradle combines them" {
     const dbg = try resolve(a, cfg, .{ .build_type = "debug" });
     try testing.expect(dbg.debuggable and !dbg.minify);
     try testing.expectEqualStrings("debug", dbg.signing.?);
+}
+
+test "Crashlytics uploads follow the build type, as the plugin's defaults do" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg: model.AndroidConfig = .{
+        .build_types = &.{
+            .{ .name = "release", .minify = true, .crashlytics_native_symbols = true },
+            .{ .name = "beta", .minify = true, .crashlytics_mapping_upload = false },
+        },
+    };
+    const release = try resolve(a, cfg, .{ .build_type = "release" });
+    try testing.expect(release.crashlytics_mapping_upload and release.crashlytics_native_symbols);
+    const beta = try resolve(a, cfg, .{ .build_type = "beta" });
+    try testing.expect(!beta.crashlytics_mapping_upload and !beta.crashlytics_native_symbols);
+    const debug = try resolve(a, cfg, .{ .build_type = "debug" });
+    try testing.expect(!debug.crashlytics_mapping_upload and !debug.crashlytics_native_symbols);
 }
 
 test "a library variant follows the app's flavors and build type" {

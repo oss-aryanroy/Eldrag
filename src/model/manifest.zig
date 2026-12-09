@@ -7,6 +7,7 @@ const diagnostics = @import("../diagnostics.zig");
 const model = @import("build_model.zig");
 const version_catalog = @import("version_catalog.zig");
 const gradle_parser = @import("gradle_parser.zig");
+const signing = @import("../android/signing.zig");
 
 const JsonCustomTask = struct {
     name: []const u8,
@@ -48,7 +49,31 @@ const JsonManifest = struct {
 
 /// Discovers and loads a Gradle (`settings.gradle[.kts]` / `build.gradle[.kts]`)
 /// or native `eldrag.json` workspace from `project_dir`.
+/// `env` is where `if (System.getenv(...))` and `ORG_GRADLE_PROJECT_*` conditions around dependencies look.
 pub fn loadWorkspace(
+    gpa: Allocator,
+    io: Io,
+    project_dir: []const u8,
+    diags: *diagnostics.DiagnosticBag,
+    env: ?*const std.process.Environ.Map,
+) !model.WorkspaceConfig {
+    var ws = try loadWorkspaceUnconditioned(gpa, io, project_dir, diags);
+    errdefer ws.deinit();
+    const a = ws.arena.allocator();
+    for (ws.projects.items) |*proj| {
+        const ctx: signing.Context = .{ .io = io, .env = env, .root_dir = ws.root_dir, .module_dir = proj.dir };
+        var kept: usize = 0;
+        for (proj.dependencies.items) |dep| {
+            if (dep.condition) |c| if (!try signing.holds(a, ctx, c)) continue;
+            proj.dependencies.items[kept] = dep;
+            kept += 1;
+        }
+        proj.dependencies.shrinkRetainingCapacity(kept);
+    }
+    return ws;
+}
+
+fn loadWorkspaceUnconditioned(
     gpa: Allocator,
     io: Io,
     project_dir: []const u8,
@@ -308,7 +333,7 @@ test "root script Kotlin and KSP versions reach modules" {
     }
     var diags = diagnostics.DiagnosticBag.init(testing.allocator);
     defer diags.deinit();
-    var ws = try loadWorkspace(testing.allocator, testing.io, base, &diags);
+    var ws = try loadWorkspace(testing.allocator, testing.io, base, &diags, null);
     defer ws.deinit();
     const app = &ws.projects.items[ws.projects.items.len - 1];
     try testing.expectEqualStrings("2.0.21", app.kotlinVersion());
@@ -711,7 +736,7 @@ test "loadWorkspace loads multi-module Gradle workspace and propagates subprojec
     var diags = diagnostics.DiagnosticBag.init(gpa);
     defer diags.deinit();
 
-    var ws = try loadWorkspace(gpa, io, base, &diags);
+    var ws = try loadWorkspace(gpa, io, base, &diags, null);
     defer ws.deinit();
 
     try testing.expectEqualStrings("multi-demo", ws.root_name);
@@ -786,7 +811,7 @@ test "loadWorkspace discovers React Native android/ subdirectory and resolves ro
     var diags = diagnostics.DiagnosticBag.init(gpa);
     defer diags.deinit();
 
-    var ws = try loadWorkspace(gpa, io, base, &diags);
+    var ws = try loadWorkspace(gpa, io, base, &diags, null);
     defer ws.deinit();
 
     try testing.expect(ws.rn_root_dir != null);
@@ -797,4 +822,46 @@ test "loadWorkspace discovers React Native android/ subdirectory and resolves ro
     try testing.expectEqualStrings("24", app.android.min_sdk.?);
     try testing.expectEqualStrings("27.1.12297006", app.android.ndk_version.?);
     try testing.expect(!app.android.has_release_keystore);
+}
+
+test "dependencies under an if keep only the branch that gradle.properties selects" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    const script =
+        \\plugins { id 'java' }
+        \\dependencies {
+        \\    if (hermesEnabled.toBoolean()) {
+        \\        implementation "org.example:hermes:1.0"
+        \\    } else {
+        \\        implementation "org.example:jsc:1.0"
+        \\    }
+        \\    if (project.hasProperty("unset")) {
+        \\        implementation "org.example:unset:1.0"
+        \\    }
+        \\}
+    ;
+    const path = try fs_util.path.join(testing.allocator, &.{ base, "build.gradle" });
+    defer testing.allocator.free(path);
+    try fs_util.writeFileAtomic(testing.allocator, testing.io, path, script);
+    const props = try fs_util.path.join(testing.allocator, &.{ base, "gradle.properties" });
+    defer testing.allocator.free(props);
+
+    for ([_]struct { value: []const u8, want: []const u8 }{
+        .{ .value = "true", .want = "hermes" },
+        .{ .value = "false", .want = "jsc" },
+    }) |case| {
+        const text = try std.fmt.allocPrint(testing.allocator, "hermesEnabled={s}\n", .{case.value});
+        defer testing.allocator.free(text);
+        try fs_util.writeFileAtomic(testing.allocator, testing.io, props, text);
+        var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+        defer diags.deinit();
+        var ws = try loadWorkspace(testing.allocator, testing.io, base, &diags, null);
+        defer ws.deinit();
+        const deps = ws.projects.items[0].dependencies.items;
+        try testing.expectEqual(@as(usize, 1), deps.len);
+        try testing.expectEqualStrings(case.want, deps[0].target.external.artifact);
+    }
 }

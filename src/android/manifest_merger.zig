@@ -241,16 +241,29 @@ pub fn mergeManifests(gpa: Allocator, io: Io, opts: ManifestMergeOptions) !void 
     try fs_util.writeFileAtomic(gpa, io, opts.output_path, out.items);
 }
 
-/// Stands in for the Crashlytics Gradle plugin: without this string the SDK throws at
-/// app startup. The all-zero ID is what the plugin emits when no mapping is uploaded.
-// ponytail: no mapping/native-symbol upload to Crashlytics; generate a real ID when that lands.
-pub const crashlytics_values_xml =
-    \\<?xml version="1.0" encoding="utf-8"?>
-    \\<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/com.google.firebase.crashlytics.mapping_file_id">
-    \\    <string name="com.google.firebase.crashlytics.mapping_file_id" translatable="false">00000000000000000000000000000000</string>
-    \\</resources>
-    \\
-;
+/// The Firebase app ID (`mobilesdk_app_id`) of the client in `google-services.json` for `application_id`.
+pub fn googleAppId(a: Allocator, io: Io, google_services_json_path: []const u8, application_id: []const u8) !?[]const u8 {
+    const raw = fs_util.readFileAlloc(a, io, google_services_json_path, 4 * 1024 * 1024) catch return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return null;
+    const root = switch (parsed) {
+        .object => |o| o,
+        else => return null,
+    };
+    const clients = switch (root.get("client") orelse return null) {
+        .array => |ar| ar,
+        else => return null,
+    };
+    for (clients.items) |ci| {
+        if (ci != .object) continue;
+        const info = (ci.object.get("client_info") orelse continue);
+        if (info != .object) continue;
+        const android = info.object.get("android_client_info") orelse continue;
+        if (android != .object) continue;
+        const pkg = jsonGetStr(android.object, "package_name") orelse continue;
+        if (std.mem.eql(u8, pkg, application_id)) return jsonGetStr(info.object, "mobilesdk_app_id");
+    }
+    return null;
+}
 
 pub fn generateGoogleServicesXml(
     gpa: Allocator,

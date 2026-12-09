@@ -23,6 +23,7 @@ pub const react_native = @import("react_native.zig");
 pub const dex = @import("dex.zig");
 pub const apk_packager = @import("apk_packager.zig");
 pub const bundle_mod = @import("bundle.zig");
+pub const crashlytics = @import("crashlytics.zig");
 const signing = @import("signing.zig");
 const variant_mod = @import("variant.zig");
 const mockable = @import("mockable.zig");
@@ -41,7 +42,9 @@ const jar_writer = @import("../toolchain/jar_writer.zig");
 pub const LocalLibraryModule = manifest_merger.LocalLibraryModule;
 
 pub const NativeAndroidBuildOptions = struct {
-    storage_mode: ephemeral.StorageMode = .ephemeral,
+    storage_mode: ephemeral.StorageMode = .persistent_cas,
+    /// Where task results are kept (the project's build folder). Falls back to the dependency cache.
+    app_cas: ?*cas_mod.CacheStore = null,
     build_type: []const u8 = "debug",
     /// One product flavor per dimension.
     flavors: []const []const u8 = &.{},
@@ -583,7 +586,7 @@ pub fn buildAndroidWorkspace(
         enable_r8 = true;
     }
 
-    const task_cas: ?*cas_mod.CacheStore = if (opts.storage_mode == .persistent_cas) cas else null;
+    const task_cas: ?*cas_mod.CacheStore = if (opts.storage_mode == .persistent_cas) (opts.app_cas orelse cas) else null;
 
     if (ws.rn_root_dir != null) progress.step("Preparing React Native");
     var rn_prep_opt: ?react_native.PreparedRnProject = if (ws.rn_root_dir) |rn_root|
@@ -892,7 +895,7 @@ pub fn buildAndroidWorkspace(
     defer gpa.free(aars_dir);
     progress.step(":app:extractAars");
     const t_aar0 = Io.Clock.awake.now(io);
-    const extracted_aars = try aar_mod.extractAarsParallel(gpa, io, aar_inputs.items, aars_dir, opts.max_jobs, if (task_cas) |c|
+    const extracted_aars = try aar_mod.extractAarsParallel(gpa, io, aar_inputs.items, aars_dir, opts.max_jobs, if (if (opts.storage_mode == .persistent_cas) cas else null) |c|
         try fs_util.path.join(a, &.{ c.root_dir, "tool-cache", "aar" })
     else
         null);
@@ -975,6 +978,7 @@ pub fn buildAndroidWorkspace(
         }
     }
 
+    var ndk_unstripped_root: ?[]const u8 = null;
     if (combined_cmake_specs.items.len > 0) {
         const default_ndk_abis = [_][]const u8{ "arm64-v8a", "armeabi-v7a", "x86", "x86_64" };
         const target_abis = effective_abis orelse if (rn_prep_opt) |rp| rp.default_abis else &default_ndk_abis;
@@ -985,6 +989,12 @@ pub fn buildAndroidWorkspace(
 
         var ndk_cache_key: ?[64]u8 = null;
         var ndk_cache_hit = false;
+        // Crashlytics needs the libraries as built; the APK gets them stripped.
+        const ndk_unstripped: ?[]const u8 = if (app.hasPlugin(.firebase_crashlytics) and v.crashlytics_native_symbols)
+            try fs_util.path.join(a, &.{ ndk_scratch, "unstripped" })
+        else
+            null;
+        ndk_unstripped_root = ndk_unstripped;
         if (task_cas != null and opts.native_symbols_out_dir == null) {
             ndk_cache_key = try computeNdkCmakeKey(
                 gpa,
@@ -998,7 +1008,7 @@ pub fn buildAndroidWorkspace(
             );
             const stripped_restore = try fs_util.path.join(gpa, &.{ ndk_scratch, "stripped" });
             errdefer gpa.free(stripped_restore);
-            if (try task_cache.restoreDirAction(task_cas.?, gpa, io, &ndk_cache_key.?, stripped_restore)) {
+            if (try restoreNdkOutputs(task_cas.?, gpa, io, &ndk_cache_key.?, stripped_restore, ndk_unstripped)) {
                 const rels = try fs_util.collectFilesSorted(gpa, io, stripped_restore, ".so");
                 defer fs_util.freeStringList(gpa, rels);
                 var out_libs: std.ArrayList(apk_packager.NativeLibInput) = .empty;
@@ -1050,12 +1060,17 @@ pub fn buildAndroidWorkspace(
                 .abis = target_abis,
                 .scratch_dir = ndk_scratch,
                 .symbols_out_dir = opts.native_symbols_out_dir,
+                .unstripped_dir = ndk_unstripped,
                 .max_jobs = opts.max_jobs,
             }, build_metrics);
             if (build_metrics) |m| m.recordTask(":app:ndkCmake", if (ndk_cmake_res.success) .executed else .failed, t_cm0.untilNow(io, .awake).toMilliseconds(), ndk_cache_key) catch {};
 
             if (ndk_cmake_res.success and task_cas != null and ndk_cache_key != null and ndk_cmake_res.stripped_dir.len > 0) {
                 task_cache.storeDirAction(task_cas.?, gpa, io, ":app:ndkCmake", &ndk_cache_key.?, ndk_cmake_res.stripped_dir) catch {};
+                if (ndk_unstripped) |keep| {
+                    const unstripped_key = unstrippedKey(&ndk_cache_key.?);
+                    task_cache.storeDirAction(task_cas.?, gpa, io, ":app:ndkCmake", &unstripped_key, keep) catch {};
+                }
             }
         }
 
@@ -1145,15 +1160,85 @@ pub fn buildAndroidWorkspace(
         .output_path = merged_manifest,
     });
 
+    // Native libraries, gathered early: Crashlytics wants their build IDs in the resources.
+    var effective_excludes: std.ArrayList([]const u8) = .empty;
+    for (opts.exclude_native_libs) |ex| try effective_excludes.append(a, ex);
+    for (app.android.packaging_excludes) |ex| try effective_excludes.append(a, ex);
+    if (rn_prep_opt) |rp| {
+        for (rp.exclude_native_libs) |ex| try effective_excludes.append(a, ex);
+    }
+
+    var native_libs: std.ArrayList(apk_packager.NativeLibInput) = .empty;
+    var seen_so = std.StringHashMap(void).init(a);
+    for (ndk_cmake_res.native_libs) |nl| {
+        if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+        if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+        if (!seen_so.contains(nl.archive_path)) {
+            try seen_so.put(nl.archive_path, {});
+            try native_libs.append(a, nl);
+        }
+    }
+    const already_stripped_count = native_libs.items.len;
+    for (opts.extra_native_libs) |nl| {
+        if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+        if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+        if (!seen_so.contains(nl.archive_path)) {
+            try seen_so.put(nl.archive_path, {});
+            try native_libs.append(a, nl);
+        }
+    }
+    // The first copy of a library wins, so the most specific source set goes first.
+    var set_i = v.source_sets.len + 1;
+    while (set_i > 0) {
+        set_i -= 1;
+        const set = if (set_i == 0) "main" else v.source_sets[set_i - 1];
+        const app_jni = try fs_util.path.join(a, &.{ app.dir, "src", set, "jniLibs" });
+        try collectJniLibs(a, gpa, io, app_jni, effective_abis, effective_excludes.items, &seen_so, &native_libs);
+    }
+    for (local_mods.items) |lm| {
+        for (lm.jni_libs_dirs) |jd| {
+            try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
+        }
+    }
+    const aar_jni_start = native_libs.items.len;
+    for (extracted_aars) |ea| {
+        if (ea.jni_dir) |jd| {
+            try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
+        }
+    }
+
     const gs_json = try fs_util.path.join(a, &.{ app.dir, "google-services.json" });
     const gs_res_dir = try fs_util.path.join(a, &.{ gen_dir, "gs_res" });
     const gs_values_xml = try fs_util.path.join(a, &.{ gs_res_dir, "values", "values.xml" });
     const has_gs = try manifest_merger.generateGoogleServicesXml(gpa, io, gs_json, application_id, gs_values_xml);
 
     const has_crashlytics = app.hasPlugin(.firebase_crashlytics);
+    var crashlytics_mapping_id: []const u8 = crashlytics.blank_mapping_id;
+    var crashlytics_libs: ?[]const u8 = null;
     if (has_crashlytics) {
-        const xml = try fs_util.path.join(a, &.{ gs_res_dir, "values", "crashlytics.xml" });
-        try fs_util.writeFileAtomic(gpa, io, xml, manifest_merger.crashlytics_values_xml);
+        const values_dir = try fs_util.path.join(a, &.{ gs_res_dir, "values" });
+        // As the plugin does: a new ID for every build that uploads a mapping, zeros for one that does not.
+        if (v.crashlytics_mapping_upload) crashlytics_mapping_id = try a.dupe(u8, &crashlytics.newMappingId(io));
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ values_dir, "com_google_firebase_crashlytics_mappingfileid.xml" }), try crashlytics.mappingIdXml(a, crashlytics_mapping_id));
+        fs_util.deleteFileIfExists(io, try fs_util.path.join(a, &.{ values_dir, "crashlytics.xml" })) catch {};
+        const build_ids_xml = try fs_util.path.join(a, &.{ values_dir, "com_google_firebase_crashlytics_build_ids.xml" });
+        if (v.crashlytics_native_symbols) {
+            // Unstripped copies, taken now: the strip step later works on some of these files in place.
+            const libs_dir = try scratch.subDir("crashlytics-libs");
+            defer gpa.free(libs_dir);
+            for (native_libs.items) |nl| {
+                if (!std.mem.startsWith(u8, nl.archive_path, "lib/")) continue;
+                const abi_and_name = nl.archive_path["lib/".len..];
+                const kept = if (ndk_unstripped_root) |root| try fs_util.path.join(a, &.{ root, abi_and_name }) else "";
+                const from = if (kept.len > 0 and fs_util.fileExists(io, kept)) kept else nl.file_path;
+                try fs_util.copyFileCreatingParents(io, from, try fs_util.path.join(a, &.{ libs_dir, abi_and_name }));
+            }
+            crashlytics_libs = try a.dupe(u8, libs_dir);
+            const ids = try crashlytics.collectBuildIds(a, io, libs_dir);
+            try fs_util.writeFileAtomic(gpa, io, build_ids_xml, try crashlytics.buildIdsXml(a, ids));
+        } else {
+            fs_util.deleteFileIfExists(io, build_ids_xml) catch {};
+        }
     }
 
     var app_bc_fields: std.ArrayList(manifest_merger.BuildConfigField) = .empty;
@@ -2524,52 +2609,7 @@ pub fn buildAndroidWorkspace(
     scratch.discardSubDir("rn-codegen");
     scratch.discardSubDir("ksp");
 
-    // 10. Collect & strip native .so libraries + collect assets
-    var effective_excludes: std.ArrayList([]const u8) = .empty;
-    for (opts.exclude_native_libs) |ex| try effective_excludes.append(a, ex);
-    if (rn_prep_opt) |rp| {
-        for (rp.exclude_native_libs) |ex| try effective_excludes.append(a, ex);
-    }
-
-    var native_libs: std.ArrayList(apk_packager.NativeLibInput) = .empty;
-    var seen_so = std.StringHashMap(void).init(a);
-    for (ndk_cmake_res.native_libs) |nl| {
-        if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
-        if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
-        if (!seen_so.contains(nl.archive_path)) {
-            try seen_so.put(nl.archive_path, {});
-            try native_libs.append(a, nl);
-        }
-    }
-    const already_stripped_count = native_libs.items.len;
-    for (opts.extra_native_libs) |nl| {
-        if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
-        if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
-        if (!seen_so.contains(nl.archive_path)) {
-            try seen_so.put(nl.archive_path, {});
-            try native_libs.append(a, nl);
-        }
-    }
-    // The first copy of a library wins, so the most specific source set goes first.
-    var set_i = v.source_sets.len + 1;
-    while (set_i > 0) {
-        set_i -= 1;
-        const set = if (set_i == 0) "main" else v.source_sets[set_i - 1];
-        const app_jni = try fs_util.path.join(a, &.{ app.dir, "src", set, "jniLibs" });
-        try collectJniLibs(a, gpa, io, app_jni, effective_abis, effective_excludes.items, &seen_so, &native_libs);
-    }
-    for (local_mods.items) |lm| {
-        for (lm.jni_libs_dirs) |jd| {
-            try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
-        }
-    }
-    const aar_jni_start = native_libs.items.len;
-    for (extracted_aars) |ea| {
-        if (ea.jni_dir) |jd| {
-            try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
-        }
-    }
-
+    // 10. Strip native .so libraries + collect assets (the libraries were gathered before resources)
     if (opts.strip_native_libs) {
         if (sdk.llvm_strip_path) |strip_bin| {
             if (native_libs.items.len > already_stripped_count) {
@@ -2631,7 +2671,7 @@ pub fn buildAndroidWorkspace(
         }
         try resource_jars.appendSlice(a, all_dep_jars_and_aars.items);
     }
-    try apk_packager.packageAlignedApk(gpa, io, .{
+    var pack_opts: apk_packager.PackageApkOptions = .{
         .ap_path = ap_path,
         .dex_files = dex_res.dex_files,
         .native_libs = native_libs.items,
@@ -2643,7 +2683,36 @@ pub fn buildAndroidWorkspace(
         .compress_assets = opts.compress_dex,
         .release_compression = !is_debug,
         .bundle_module = opts.bundle,
-    });
+        .excludes = app.android.packaging_excludes,
+    };
+    // `splits.abi` gives one APK per ABI (and a universal one if asked); a bundle splits by itself.
+    var targets: std.ArrayList(SplitTarget) = .empty;
+    const abi_splits: ?model.AbiSplits = if (opts.bundle) null else app.android.abi_splits;
+    if (abi_splits) |sp| {
+        if (sp.universal) {
+            try apk_packager.packageAlignedApk(gpa, io, pack_opts);
+            try targets.append(a, .{ .label = "universal", .unsigned = unsigned_apk });
+        }
+        for (sp.abis) |abi| {
+            if (!abiAllowed(effective_abis, abi)) continue;
+            var own: std.ArrayList(apk_packager.NativeLibInput) = .empty;
+            for (native_libs.items) |nl| {
+                if (std.mem.eql(u8, abiFromArchivePath(nl.archive_path), abi)) try own.append(a, nl);
+            }
+            if (own.items.len == 0) {
+                if (!opts.quiet) progress.note("[eldrag] No native libraries for {s}; no split APK for it", .{abi});
+                continue;
+            }
+            pack_opts.native_libs = own.items;
+            pack_opts.output_unsigned_apk_path = try fs_util.path.join(a, &.{ scratch.root_dir, try std.fmt.allocPrint(a, "app-unsigned-{s}.apk", .{abi}) });
+            try apk_packager.packageAlignedApk(gpa, io, pack_opts);
+            try targets.append(a, .{ .label = abi, .unsigned = pack_opts.output_unsigned_apk_path });
+        }
+    }
+    if (targets.items.len == 0) {
+        try apk_packager.packageAlignedApk(gpa, io, pack_opts);
+        try targets.append(a, .{ .label = "", .unsigned = unsigned_apk });
+    }
     if (build_metrics) |m| m.recordTask(if (opts.bundle) ":app:packageModule" else ":app:packageApk", .executed, t_pk0.untilNow(io, .awake).toMilliseconds(), null) catch {};
 
     // Use-and-throw intermediates before signing!
@@ -2659,7 +2728,7 @@ pub fn buildAndroidWorkspace(
     fs_util.deleteFileIfExists(io, ap_path) catch {};
 
     // 11b. `.aab`: bundletool turns the base module zip into an unsigned bundle
-    var unsigned_out: []const u8 = unsigned_apk;
+    var unsigned_out: []const u8 = targets.items[0].unsigned;
     if (opts.bundle) {
         const bundle_scratch = try scratch.subDir("bundle");
         defer gpa.free(bundle_scratch);
@@ -2696,11 +2765,17 @@ pub fn buildAndroidWorkspace(
         progress.note("[eldrag] Note: no release key; signing with a debug keystore", .{});
     }
     try stdout.flush();
-    const final_apk = if (opts.output_apk_override) |over|
+    var final_apk = if (opts.output_apk_override) |over|
         try gpa.dupe(u8, over)
     else
         try defaultOutputPath(gpa, a, app.dir, opts);
     errdefer gpa.free(final_apk);
+    const base_apk = try a.dupe(u8, final_apk);
+    if (targets.items[0].label.len > 0) {
+        const primary = try splitOutputPath(gpa, final_apk, opts.build_type, targets.items[0].label);
+        gpa.free(final_apk);
+        final_apk = primary;
+    }
 
     const proj_debug_ks = try fs_util.path.join(a, &.{ app.dir, "debug.keystore" });
     const keytool = try deriveKeytoolPath(a, toolchains.java.javac_path);
@@ -2741,6 +2816,52 @@ pub fn buildAndroidWorkspace(
         };
     }
 
+    // The other `splits.abi` APKs, signed the same way.
+    var split_apks: std.ArrayList([]const u8) = .empty;
+    for (targets.items[1..]) |t| {
+        const path = try splitOutputPath(a, base_apk, opts.build_type, t.label);
+        var split_sign = sign_options;
+        split_sign.unsigned_apk_path = t.unsigned;
+        split_sign.final_apk_path = path;
+        const split_out = try apk_packager.signApk(gpa, io, split_sign, build_metrics);
+        defer gpa.free(split_out.output);
+        if (!split_out.success) {
+            gpa.free(final_apk);
+            return .{ .gpa = gpa, .success = false, .peak_scratch_bytes = scratch.measureBytes(), .error_msg = try std.fmt.allocPrint(gpa, "signing {s} failed:\n{s}", .{ path, split_out.output }) };
+        }
+        try split_apks.append(a, path);
+        if (!opts.quiet) {
+            const size = (try hash.sha256FileWithSize(io, path)).size;
+            progress.note("  Output: {s} ({d:.2} MiB)", .{ path, @as(f64, @floatFromInt(size)) / (1024.0 * 1024.0) });
+        }
+    }
+
+    if (has_crashlytics) {
+        const want_mapping = v.crashlytics_mapping_upload and enable_r8;
+        if (want_mapping or crashlytics_libs != null) {
+            const work = try scratch.subDir("crashlytics");
+            defer gpa.free(work);
+            crashlytics.publish(gpa, io, .{
+                .java_path = toolchains.java.java_path,
+                .variant_cap = try capitalized(a, v.name),
+                .application_id = application_id,
+                .google_app_id = try manifest_merger.googleAppId(a, io, gs_json, application_id),
+                .mapping_path = if (want_mapping) mapping_path else null,
+                .mapping_id = crashlytics_mapping_id,
+                .libs_dir = crashlytics_libs,
+                .work_dir = work,
+                .cas = if (opts.storage_mode == .ephemeral) null else cas,
+                .repos = all_repos.items,
+                .local_m2_dir = opts.local_m2_dir,
+                .offline = opts.offline,
+                .env = env_map,
+                .quiet = opts.quiet,
+            }, build_metrics);
+            scratch.discardSubDir("crashlytics");
+            scratch.discardSubDir("crashlytics-libs");
+        }
+    }
+
     if (enable_r8) {
         // Needed to read this build's stack traces; AGP writes it to the same place.
         try fs_util.copyFileCreatingParents(io, mapping_path, try fs_util.path.join(a, &.{ app.dir, "build", "outputs", "mapping", v.name, "mapping.txt" }));
@@ -2749,7 +2870,8 @@ pub fn buildAndroidWorkspace(
 
     if (opts.install) {
         const adb = try fs_util.path.join(a, &.{ sdk.sdk_root, "platform-tools", "adb" });
-        const installed = try std.process.run(a, io, .{ .argv = &.{ adb, "install", "-r", final_apk }, .environ_map = env_map });
+        const install_apk = if (split_apks.items.len > 0) try deviceSplit(a, io, adb, env_map, targets.items, final_apk, base_apk, opts.build_type) else final_apk;
+        const installed = try std.process.run(a, io, .{ .argv = &.{ adb, "install", "-r", install_apk }, .environ_map = env_map });
         if (!installed.term.success()) {
             gpa.free(final_apk);
             return .{
@@ -2877,6 +2999,24 @@ fn collectKtAndJava(
             try appendUniqueStr(a, java_list, p);
         }
     }
+}
+
+/// The action holding the as-built libraries next to the stripped ones stored under `key`.
+fn unstrippedKey(key: *const [64]u8) [64]u8 {
+    var h = hash.Hasher.init();
+    h.updateRaw(key);
+    h.updateTag("unstripped");
+    return h.finalHex();
+}
+
+/// Restores the stripped libraries and, when wanted, the unstripped ones. Missing either is a miss.
+fn restoreNdkOutputs(cas: *cas_mod.CacheStore, gpa: Allocator, io: Io, key: *const [64]u8, stripped_dir: []const u8, unstripped_dir: ?[]const u8) !bool {
+    if (!try task_cache.restoreDirAction(cas, gpa, io, key, stripped_dir)) return false;
+    const keep = unstripped_dir orelse return true;
+    const unstripped_key = unstrippedKey(key);
+    if (try task_cache.restoreDirAction(cas, gpa, io, &unstripped_key, keep)) return true;
+    fs_util.deleteTreeIfExists(io, stripped_dir) catch {};
+    return false;
 }
 
 fn computeNdkCmakeKey(
@@ -3151,10 +3291,43 @@ fn collectJniLibs(
     }
 }
 
+fn capitalized(a: Allocator, s: []const u8) ![]u8 {
+    const out = try a.dupe(u8, s);
+    if (out.len > 0) out[0] = std.ascii.toUpper(out[0]);
+    return out;
+}
+
+const SplitTarget = struct {
+    /// The ABI, `universal`, or empty for the one APK of a build without splits.
+    label: []const u8,
+    unsigned: []const u8,
+};
+
+/// `app-release.apk` becomes `app-arm64-v8a-release.apk`, as Gradle names an ABI split.
+fn splitOutputPath(alloc: Allocator, base: []const u8, build_type: []const u8, label: []const u8) ![]u8 {
+    const stem = if (std.mem.endsWith(u8, base, ".apk")) base[0 .. base.len - 4] else base;
+    const suffix = try std.fmt.allocPrint(alloc, "-{s}", .{build_type});
+    defer alloc.free(suffix);
+    const cut = if (std.mem.endsWith(u8, stem, suffix)) stem.len - suffix.len else stem.len;
+    return std.fmt.allocPrint(alloc, "{s}-{s}{s}.apk", .{ stem[0..cut], label, stem[cut..] });
+}
+
+/// Of the split APKs, the one for the first ABI the connected device lists; else the universal or first one.
+fn deviceSplit(a: Allocator, io: Io, adb: []const u8, env: ?*const std.process.Environ.Map, targets: []const SplitTarget, primary: []const u8, base: []const u8, build_type: []const u8) ![]const u8 {
+    const res = std.process.run(a, io, .{ .argv = &.{ adb, "shell", "getprop", "ro.product.cpu.abilist" }, .environ_map = env }) catch return primary;
+    var abis = std.mem.splitScalar(u8, std.mem.trim(u8, res.stdout, " \r\n"), ',');
+    while (abis.next()) |abi| {
+        for (targets) |t| {
+            if (std.mem.eql(u8, t.label, abi)) return splitOutputPath(a, base, build_type, abi);
+        }
+    }
+    return primary;
+}
+
 fn isExcludedNativeLib(excludes: []const []const u8, archive_path: []const u8) bool {
     const base = fs_util.path.basename(archive_path);
     for (excludes) |ex| {
-        if (std.mem.eql(u8, base, ex) or std.mem.eql(u8, archive_path, ex)) return true;
+        if (std.mem.eql(u8, base, ex) or std.mem.eql(u8, archive_path, ex) or apk_packager.antMatch(ex, archive_path)) return true;
     }
     return false;
 }

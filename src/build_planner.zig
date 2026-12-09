@@ -68,6 +68,8 @@ pub const BuildPlan = struct {
     io: Io,
     ws: *const model.WorkspaceConfig,
     cas: *cas_mod.CacheStore,
+    /// Task results. Lives under the project's build folder, apart from the shared dependency cache.
+    app_cas: *cas_mod.CacheStore,
     stat_cache: *fp.StatCache,
     toolchains: *iface.ToolchainRegistry,
     build_metrics: ?*metrics.BuildMetrics,
@@ -82,13 +84,14 @@ pub const BuildPlan = struct {
         io: Io,
         ws: *const model.WorkspaceConfig,
         cas: *cas_mod.CacheStore,
+        app_cas: *cas_mod.CacheStore,
         stat_cache: *fp.StatCache,
         toolchains: *iface.ToolchainRegistry,
         build_metrics: ?*metrics.BuildMetrics,
         diags: *diagnostics.DiagnosticBag,
         options: PlanOptions,
     ) !BuildPlan {
-        const eldrag_dir = try fs_util.path.join(gpa, &.{ ws.root_dir, ".eldrag" });
+        const eldrag_dir = try appDir(gpa, ws.root_dir);
         errdefer gpa.free(eldrag_dir);
 
         var states = try gpa.alloc(ProjectRuntimeState, ws.projects.items.len);
@@ -272,6 +275,7 @@ pub const BuildPlan = struct {
             .io = io,
             .ws = ws,
             .cas = cas,
+            .app_cas = app_cas,
             .stat_cache = stat_cache,
             .toolchains = toolchains,
             .build_metrics = build_metrics,
@@ -722,10 +726,10 @@ pub const BuildPlan = struct {
         }
 
         if (!self.options.no_cache and !self.options.rerun_tasks) {
-            if (try self.cas.getAction(self.gpa, &ak)) |act_val| {
+            if (try self.app_cas.getAction(self.gpa, &ak)) |act_val| {
                 var act = act_val;
                 defer act.deinit(self.gpa);
-                try self.cas.materializeAction(self.gpa, &act, out_dir);
+                try self.app_cas.materializeAction(self.gpa, &act, out_dir);
                 try self.saveActOutputsToState(state_p, qname, &ak, act.outputs);
                 return .{ .status = .from_cache, .action_key = ak };
             }
@@ -995,10 +999,10 @@ pub const BuildPlan = struct {
         }
 
         if (!must_generate and !self.options.no_cache and !self.options.rerun_tasks) {
-            if (try self.cas.getAction(self.gpa, &ak)) |act_val| {
+            if (try self.app_cas.getAction(self.gpa, &ak)) |act_val| {
                 var act = act_val;
                 defer act.deinit(self.gpa);
-                try self.cas.materializeAction(self.gpa, &act, out_dir);
+                try self.app_cas.materializeAction(self.gpa, &act, out_dir);
                 try self.saveActOutputsToState(state_p, qname, &ak, act.outputs);
                 return .{ .status = .from_cache, .action_key = ak };
             }
@@ -1219,10 +1223,10 @@ pub const BuildPlan = struct {
         }
 
         if (!self.options.no_cache and !self.options.rerun_tasks) {
-            if (try self.cas.getAction(self.gpa, &ak)) |act_val| {
+            if (try self.app_cas.getAction(self.gpa, &ak)) |act_val| {
                 var act = act_val;
                 defer act.deinit(self.gpa);
-                try self.cas.materializeAction(self.gpa, &act, out_dir);
+                try self.app_cas.materializeAction(self.gpa, &act, out_dir);
                 try self.saveActOutputsToState(state_p, qname, &ak, act.outputs);
                 return .{ .status = .from_cache, .action_key = ak };
             }
@@ -1344,11 +1348,11 @@ pub const BuildPlan = struct {
         }
 
         if (!self.options.no_cache and !self.options.rerun_tasks) {
-            if (try self.cas.getAction(self.gpa, &ak)) |act_val| {
+            if (try self.app_cas.getAction(self.gpa, &ak)) |act_val| {
                 var act = act_val;
                 defer act.deinit(self.gpa);
                 if (act.outputs.len == 1) {
-                    const bp = try self.cas.blobPathAlloc(self.gpa, &act.outputs[0].sha256);
+                    const bp = try self.app_cas.blobPathAlloc(self.gpa, &act.outputs[0].sha256);
                     defer self.gpa.free(bp);
                     try fs_util.copyFileCreatingParents(self.io, bp, st.jar_path);
                     try self.setJarHash(st, act.outputs[0].sha256);
@@ -1369,10 +1373,10 @@ pub const BuildPlan = struct {
             .output_jar_path = st.jar_path,
         });
 
-        const put_res = try self.cas.putFile(st.jar_path, .artifact);
+        const put_res = try self.app_cas.putFile(st.jar_path, .artifact);
         try self.setJarHash(st, put_res.sha256);
 
-        try self.cas.putAction(qname, &ak, &.{.{
+        try self.app_cas.putAction(qname, &ak, &.{.{
             .rel_path = fs_util.path.basename(st.jar_path),
             .sha256 = put_res.sha256,
             .size = put_res.size,
@@ -1830,8 +1834,19 @@ pub const BuildPlan = struct {
         return .{ .status = .executed, .action_key = ak };
     }
 
+    /// Removes build output but keeps `build/eldrag`, as Gradle keeps `.gradle`: it holds cached task results.
+    fn cleanBuildDir(self: *BuildPlan, build_dir: []const u8) !void {
+        var dir = fs_util.openDir(self.io, build_dir, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (std.mem.eql(u8, entry.name, "eldrag")) continue;
+            try dir.deleteTree(self.io, entry.name);
+        }
+    }
+
     fn execClean(self: *BuildPlan, st: *ProjectRuntimeState) !scheduler.TaskExecResult {
-        try fs_util.deleteTreeIfExists(self.io, st.build_dir);
+        try self.cleanBuildDir(st.build_dir);
         for ([_][]const u8{
             "processResources",
             "processTestResources",
@@ -1895,12 +1910,12 @@ pub const BuildPlan = struct {
         for (snap, 0..) |s, i| {
             const abs = try fs_util.resolvePath(self.gpa, out_dir, s.rel_path);
             defer self.gpa.free(abs);
-            const pr = try self.cas.putFile(abs, .artifact);
+            const pr = try self.app_cas.putFile(abs, .artifact);
             act_outs[i] = .{ .rel_path = s.rel_path, .sha256 = pr.sha256, .size = pr.size };
             state_outs[i] = .{ .rel_path = s.rel_path, .sha256 = pr.sha256, .size = pr.size };
         }
 
-        try self.cas.putAction(qname, ak, act_outs);
+        try self.app_cas.putAction(qname, ak, act_outs);
         try fp.saveTaskState(self.gpa, self.io, state_path, qname, ak, state_outs);
     }
 
@@ -2029,6 +2044,12 @@ fn appendDirFileHashes(
     }
 }
 
+/// Everything Eldrag keeps about one project: task state, locks, the stat cache and task results.
+/// It sits in the project's build folder, so it is ignored by version control and removed by `clean`.
+pub fn appDir(gpa: Allocator, ws_root_dir: []const u8) ![]u8 {
+    return fs_util.path.join(gpa, &.{ ws_root_dir, "build", "eldrag" });
+}
+
 pub fn qualifyTaskName(gpa: Allocator, project_path: []const u8, task_name: []const u8) ![]u8 {
     if (std.mem.eql(u8, project_path, ":")) {
         return std.fmt.allocPrint(gpa, ":{s}", .{task_name});
@@ -2122,16 +2143,23 @@ test "BuildPlan executes multi-module Java + Kotlin build, incremental no-op, an
 
     const cache_dir = try fs_util.path.join(gpa, &.{ base, ".cas" });
     defer gpa.free(cache_dir);
-    const stat_path = try fs_util.path.join(gpa, &.{ base, ".eldrag", "stat-cache.json" });
+    const app_dir = try appDir(gpa, base);
+    defer gpa.free(app_dir);
+    const stat_path = try fs_util.path.join(gpa, &.{ app_dir, "stat-cache.json" });
     defer gpa.free(stat_path);
 
     var diags = diagnostics.DiagnosticBag.init(gpa);
     defer diags.deinit();
-    var ws = try manifest.loadWorkspace(gpa, io, base, &diags);
+    var ws = try manifest.loadWorkspace(gpa, io, base, &diags, null);
     defer ws.deinit();
 
     var cas = try cas_mod.CacheStore.init(gpa, io, cache_dir, 64 * 1024 * 1024);
     defer cas.deinit();
+    // Task results live in the project's build folder, which `clean` must not take with it.
+    const app_cache_dir = try fs_util.path.join(gpa, &.{ app_dir, "cache" });
+    defer gpa.free(app_cache_dir);
+    var app_cas = try cas_mod.CacheStore.init(gpa, io, app_cache_dir, 64 * 1024 * 1024);
+    defer app_cas.deinit();
     var sc = try fp.StatCache.load(gpa, io, stat_path);
     defer sc.deinit();
     var reg = try iface.ToolchainRegistry.discoverJava(gpa, io, null, null, null);
@@ -2140,7 +2168,7 @@ test "BuildPlan executes multi-module Java + Kotlin build, incremental no-op, an
 
     // 1. Cold build
     {
-        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &sc, &reg, null, &diags, .{ .offline = true });
+        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &app_cas, &sc, &reg, null, &diags, .{ .offline = true });
         defer plan.deinit();
         var sum = try plan.execute(&.{"build"}, .{ .max_jobs = 2 }, null);
         defer sum.deinit();
@@ -2158,7 +2186,7 @@ test "BuildPlan executes multi-module Java + Kotlin build, incremental no-op, an
 
     // 2. No-op build -> 0 executed, all up-to-date
     {
-        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &sc, &reg, null, &diags, .{ .offline = true });
+        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &app_cas, &sc, &reg, null, &diags, .{ .offline = true });
         defer plan.deinit();
         var sum = try plan.execute(&.{"build"}, .{ .max_jobs = 2 }, null);
         defer sum.deinit();
@@ -2169,14 +2197,14 @@ test "BuildPlan executes multi-module Java + Kotlin build, incremental no-op, an
 
     // 3. Clean + rebuild -> restored FROM-CACHE!
     {
-        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &sc, &reg, null, &diags, .{ .offline = true });
+        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &app_cas, &sc, &reg, null, &diags, .{ .offline = true });
         defer plan.deinit();
         var clean_sum = try plan.execute(&.{"clean"}, .{ .max_jobs = 1 }, null);
         defer clean_sum.deinit();
         try testing.expect(clean_sum.success);
     }
     {
-        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &sc, &reg, null, &diags, .{ .offline = true });
+        var plan = try BuildPlan.create(gpa, io, &ws, &cas, &app_cas, &sc, &reg, null, &diags, .{ .offline = true });
         defer plan.deinit();
         var sum = try plan.execute(&.{"build"}, .{ .max_jobs = 2 }, null);
         defer sum.deinit();

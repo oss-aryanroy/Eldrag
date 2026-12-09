@@ -6,6 +6,14 @@ It is experimental: it covers a subset of Gradle (see the [roadmap](docs/ROADMAP
 
 It keeps Zig in charge of lifecycle, configuration parsing, DAG scheduling, Maven dependency resolution, content-addressable storage, incremental fingerprinting, and deterministic JAR packaging—while delegating compilation (`javac`, `kotlinc`) and test execution (`JUnit`) behind isolated toolchain boundaries with **zero persistent JVM daemons**.
 
+## Install
+
+```bash
+./install.sh
+```
+
+This builds Eldrag (needs Zig `0.17.1`), installs it to `~/.eldrag/bin` and makes `eldrag` available in every terminal: it links into a directory already on your `PATH` (Homebrew's `bin`, `/usr/local/bin`, `~/.local/bin`) or, failing that, adds `~/.eldrag/bin` to your shell profile. Set `ELDRAG_HOME` first to install somewhere else.
+
 ## Key Features
 
 - **Single Native Binary**: One standalone executable (`zig-out/bin/eldrag`), with **0 MiB idle memory**.
@@ -33,6 +41,10 @@ Needs a JDK and the Android SDK (plus NDK and CMake for native code). For React 
 - Product flavors and custom build types work in app and library modules. As in Gradle, `assembleDebug` builds every flavor's debug variant; unlike Gradle, a bare `build`, `assemble` or `test` means debug only.
 - Signing follows the build type's `signingConfigs`. `--keystore` overrides it. A release fails if its configured key cannot be read; a release with no `signingConfig` is signed with a debug key and says so.
 - R8 runs in full mode, as in AGP 8. `android.enableR8.fullMode=false` turns it off.
+- `if`/`else` around dependencies is read when the condition uses Gradle properties, environment variables, `hasProperty`, `toBoolean()`, `==`/`!=`, `!`, `&&` or `||`, as in `if (hermesEnabled.toBoolean())`. A property that is not set counts as absent, and `-P` flags are not read. Any other condition (a function call, a file check) skips its dependencies with a warning.
+- `splits { abi { ... } }` writes one signed APK per ABI (`app-arm64-v8a-release.apk`) plus `app-universal-release.apk` when `universalApk` is set; `--install` puts the one the device runs on it. `packaging` and `packagingOptions` `excludes` (Ant patterns such as `**/libjsc.so` or `/META-INF/{AL2.0,LGPL2.1}`) leave those files out of the APK. A duplicate file keeps its first copy, so `pickFirsts` needs nothing.
+- `rootProject.allprojects { repositories { ... } }` in a module script adds those repositories.
+- With the Crashlytics plugin, a build does what the Gradle plugin does. A minified release gets a new mapping ID (all zeros otherwise) and, with `nativeSymbolUploadEnabled`, the native libraries' build IDs. After signing, R8's mapping and the native symbols are uploaded with Google's own `firebase-crashlytics-buildtools`, fetched like R8, using the app ID in `google-services.json`. An upload that cannot be made (no network, no app ID) shows as a failed task with the reason and does not fail the build. As with Gradle, the new ID makes each such release APK differ from the last.
 - A computed `buildConfigField` is left out with a warning; supply it with `--build-config-env String:NAME=ENV_VAR`.
 - Unit tests support `testOptions`, Robolectric and `--tests`. Instrumented tests need an unminified variant. Lint covers the app module and needs the SDK's `cmdline-tools`.
 - Not supported: data binding in library modules and `project(...)` processors (the build stops). Ignored settings are printed as warnings.
@@ -43,7 +55,12 @@ In a terminal, each task prints as it finishes and a live line below shows what 
 
 ## Caching
 
-By default an Android build keeps nothing between runs. `--persistent-cache` keeps task results (JVM builds always do). Editing a method body does not recompile dependent modules.
+Eldrag keeps two kinds of data apart, as Gradle does with `~/.gradle` and `build/`:
+
+- `~/.eldrag` (the Eldrag home; `ELDRAG_HOME` or `-g` change it) holds what any project can reuse: downloaded dependencies, extracted AARs, downloaded tools (`cache/`) and the installed binary (`bin/`). `--cache-dir` or `ELDRAG_CACHE_DIR` move just the cache.
+- `<project>/build/eldrag` holds that project's task results, state and file hashes. Version control already ignores `build/`. `clean` leaves it alone, so a rebuild after `clean` restores outputs from it; delete the folder to force a full rebuild.
+
+Task results are kept by default for JVM and Android builds. `--ephemeral` keeps nothing between runs (no cache, no intermediates) and `--keep-deps` keeps only downloads. Cached results are tied to the Eldrag build that made them, so upgrading Eldrag rebuilds once. Editing a method body does not recompile dependent modules.
 
 To share results between machines, point at any server that stores what you `PUT` and returns it on `GET`:
 
