@@ -5,6 +5,7 @@ const File = Io.File;
 const Allocator = std.mem.Allocator;
 
 pub const path = Dir.path;
+pub const classpath_sep = if (@import("builtin").os.tag == .windows) ";" else ":";
 
 /// Opens a directory, handling both absolute and relative paths.
 pub fn openDir(io: Io, dir_path: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
@@ -273,6 +274,52 @@ pub fn resolvePath(gpa: Allocator, base_dir: []const u8, rel_or_abs: []const u8)
         return try gpa.dupe(u8, rel_or_abs);
     }
     return try path.join(gpa, &.{ base_dir, rel_or_abs });
+}
+
+/// Ant-style match as Gradle's packaging and fileTree patterns use it: `*` and `?` stay inside
+/// one path segment, `**` spans any number of them, `{a,b}` is a choice and a leading `/` is ignored.
+pub fn antMatch(pattern: []const u8, target_path: []const u8) bool {
+    const pat = std.mem.trimStart(u8, pattern, "/");
+    const target = std.mem.trimStart(u8, target_path, "/");
+    if (std.mem.indexOfScalar(u8, pat, '{')) |open| {
+        if (std.mem.indexOfScalarPos(u8, pat, open, '}')) |close| {
+            var alts = std.mem.splitScalar(u8, pat[open + 1 .. close], ',');
+            while (alts.next()) |alt| {
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const expanded = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pat[0..open], alt, pat[close + 1 ..] }) catch continue;
+                if (antMatch(expanded, target)) return true;
+            }
+            return false;
+        }
+    }
+    return matchSegments(pat, target);
+}
+
+fn matchSegments(pat: []const u8, target_path: []const u8) bool {
+    if (std.mem.startsWith(u8, pat, "**")) {
+        const rest = if (pat.len > 2 and pat[2] == '/') pat[3..] else pat[2..];
+        if (rest.len == 0) return true;
+        var tail = target_path;
+        while (true) {
+            if (matchSegments(rest, tail)) return true;
+            const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return false;
+            tail = tail[slash + 1 ..];
+        }
+    }
+    const ps = std.mem.indexOfScalar(u8, pat, '/');
+    const ts = std.mem.indexOfScalar(u8, target_path, '/');
+    if (!matchSegment(pat[0 .. ps orelse pat.len], target_path[0 .. ts orelse target_path.len])) return false;
+    if (ps == null or ts == null) return ps == null and ts == null;
+    return matchSegments(pat[ps.? + 1 ..], target_path[ts.? + 1 ..]);
+}
+
+fn matchSegment(pat: []const u8, text: []const u8) bool {
+    if (pat.len == 0) return text.len == 0;
+    return switch (pat[0]) {
+        '*' => matchSegment(pat[1..], text) or (text.len > 0 and matchSegment(pat, text[1..])),
+        '?' => text.len > 0 and matchSegment(pat[1..], text[1..]),
+        else => text.len > 0 and pat[0] == text[0] and matchSegment(pat[1..], text[1..]),
+    };
 }
 
 test "writeFileAtomic, readFileAlloc, hardLinkOrCopy, collectFilesSorted" {

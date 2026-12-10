@@ -161,14 +161,60 @@ pub const TaskGraph = struct {
         }
     }
 
+    /// Matches Gradle camelCase task abbreviations (e.g. `cJ` -> `compileJava`, `aR` -> `assembleRelease`).
+    pub fn matchesCamelAbbrev(abbrev: []const u8, full: []const u8) bool {
+        if (abbrev.len == 0 or abbrev.len > full.len) return false;
+        if (abbrev[0] != full[0]) return false;
+        var ai: usize = 0;
+        var fi: usize = 0;
+        while (ai < abbrev.len and fi < full.len) {
+            if (abbrev[ai] == full[fi]) {
+                ai += 1;
+                fi += 1;
+            } else {
+                // Advance to next word boundary (uppercase letter) or stay inside current word.
+                fi += 1;
+                while (fi < full.len and std.ascii.isLower(full[fi])) : (fi += 1) {}
+            }
+        }
+        return ai == abbrev.len;
+    }
+
+    fn matchesSelector(sel: []const u8, node: *const TaskNode) bool {
+        if (sel.len > 0 and sel[0] == ':') return std.mem.eql(u8, node.qualified_name, sel);
+        if (std.mem.eql(u8, node.name, sel) or std.mem.eql(u8, node.qualified_name, sel)) return true;
+        return matchesCamelAbbrev(sel, node.name);
+    }
+
     /// Selects target tasks and their full transitive dependency closure.
     /// Supports qualified names (e.g. ":app:jar") and unqualified names (e.g. "build" across all projects).
     pub fn selectSubgraph(self: *const TaskGraph, gpa: Allocator, selectors: []const []const u8) ![]TaskId {
+        return self.selectSubgraphWithExcludes(gpa, selectors, &.{});
+    }
+
+    pub fn selectSubgraphWithExcludes(
+        self: *const TaskGraph,
+        gpa: Allocator,
+        selectors: []const []const u8,
+        excludes: []const []const u8,
+    ) ![]TaskId {
         const eff_selectors = if (selectors.len == 0) &[_][]const u8{"build"} else selectors;
         const n = self.nodes.items.len;
         const visited = try gpa.alloc(bool, n);
         defer gpa.free(visited);
         @memset(visited, false);
+
+        const excluded = try gpa.alloc(bool, n);
+        defer gpa.free(excluded);
+        @memset(excluded, false);
+        for (self.nodes.items, 0..) |*node, i| {
+            for (excludes) |ex| {
+                if (matchesSelector(ex, node)) {
+                    excluded[i] = true;
+                    break;
+                }
+            }
+        }
 
         var queue: std.ArrayList(TaskId) = .empty;
         defer queue.deinit(gpa);
@@ -177,20 +223,33 @@ pub const TaskGraph = struct {
             var matched = false;
             if (sel.len > 0 and sel[0] == ':') {
                 if (self.by_name.get(sel)) |tid| {
-                    if (!visited[tid]) {
+                    if (!excluded[tid] and !visited[tid]) {
                         visited[tid] = true;
                         try queue.append(gpa, tid);
                     }
                     matched = true;
                 }
             } else {
-                for (self.nodes.items) |node| {
+                // First pass: exact name match
+                for (self.nodes.items) |*node| {
                     if (std.mem.eql(u8, node.name, sel) or std.mem.eql(u8, node.qualified_name, sel)) {
-                        if (!visited[node.id]) {
+                        if (!excluded[node.id] and !visited[node.id]) {
                             visited[node.id] = true;
                             try queue.append(gpa, node.id);
                         }
                         matched = true;
+                    }
+                }
+                // Second pass: camelCase abbreviation fallback
+                if (!matched) {
+                    for (self.nodes.items) |*node| {
+                        if (matchesCamelAbbrev(sel, node.name)) {
+                            if (!excluded[node.id] and !visited[node.id]) {
+                                visited[node.id] = true;
+                                try queue.append(gpa, node.id);
+                            }
+                            matched = true;
+                        }
                     }
                 }
             }
@@ -202,7 +261,7 @@ pub const TaskGraph = struct {
         while (q_idx < queue.items.len) : (q_idx += 1) {
             const tid = queue.items[q_idx];
             for (self.nodes.items[tid].deps.items) |dep_id| {
-                if (!visited[dep_id]) {
+                if (!excluded[dep_id] and !visited[dep_id]) {
                     visited[dep_id] = true;
                     try queue.append(gpa, dep_id);
                 }
@@ -241,6 +300,14 @@ test "TaskGraph detects cycles and selects transitive subgraphs" {
     const sub_all_compile = try g.selectSubgraph(gpa, &.{"compileJava"});
     defer gpa.free(sub_all_compile);
     try testing.expectEqualSlices(TaskId, &.{ a, b, c }, sub_all_compile);
+
+    try testing.expect(TaskGraph.matchesCamelAbbrev("cJ", "compileJava"));
+    try testing.expect(TaskGraph.matchesCamelAbbrev("compJ", "compileJava"));
+    try testing.expect(!TaskGraph.matchesCamelAbbrev("xJ", "compileJava"));
+
+    const sub_excl = try g.selectSubgraphWithExcludes(gpa, &.{"cJ"}, &.{":core:compileJava"});
+    defer gpa.free(sub_excl);
+    try testing.expectEqualSlices(TaskId, &.{ b, c }, sub_excl);
 
     try testing.expectError(error.UnknownTask, g.selectSubgraph(gpa, &.{":missing:task"}));
 
