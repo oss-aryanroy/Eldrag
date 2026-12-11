@@ -16,6 +16,7 @@ pub const VersionCatalog = struct {
     versions: std.StringHashMap([]const u8),
     libraries: std.StringHashMap(CatalogLibrary),
     plugins: std.StringHashMap(CatalogPlugin),
+    bundles: std.StringHashMap([]const CatalogLibrary),
 
     pub fn lookupLibrary(self: *const VersionCatalog, a: Allocator, dotted_after_libs: []const u8) ?CatalogLibrary {
         const norm = normalizeAlias(a, dotted_after_libs) catch return null;
@@ -25,6 +26,11 @@ pub const VersionCatalog = struct {
     pub fn lookupPlugin(self: *const VersionCatalog, a: Allocator, dotted_after_libs_plugins: []const u8) ?CatalogPlugin {
         const norm = normalizeAlias(a, dotted_after_libs_plugins) catch return null;
         return self.plugins.get(norm);
+    }
+
+    pub fn lookupBundle(self: *const VersionCatalog, a: Allocator, dotted_after_bundles: []const u8) ?[]const CatalogLibrary {
+        const norm = normalizeAlias(a, dotted_after_bundles) catch return null;
+        return self.bundles.get(norm);
     }
 };
 
@@ -51,16 +57,23 @@ pub fn normalizeAlias(a: Allocator, raw: []const u8) ![]u8 {
     return out;
 }
 
-const Section = enum { none, versions, libraries, plugins, other };
+const RawBundleEntry = struct {
+    norm_key: []const u8,
+    refs: []const []const u8,
+};
+
+const Section = enum { none, versions, libraries, plugins, bundles, other };
 
 /// Parses a `gradle/libs.versions.toml` file into an arena-backed `VersionCatalog`.
 pub fn parse(a: Allocator, toml: []const u8) !VersionCatalog {
     var versions = std.StringHashMap([]const u8).init(a);
     var libraries = std.StringHashMap(CatalogLibrary).init(a);
     var plugins = std.StringHashMap(CatalogPlugin).init(a);
+    var bundles = std.StringHashMap([]const CatalogLibrary).init(a);
 
     var raw_libs: std.ArrayList(RawLibEntry) = .empty;
     var raw_plugins: std.ArrayList(RawPluginEntry) = .empty;
+    var raw_bundles: std.ArrayList(RawBundleEntry) = .empty;
 
     var sec: Section = .none;
     var lines = std.mem.splitScalar(u8, toml, '\n');
@@ -76,6 +89,8 @@ pub fn parse(a: Allocator, toml: []const u8) !VersionCatalog {
                 sec = .libraries;
             } else if (std.mem.eql(u8, name, "plugins")) {
                 sec = .plugins;
+            } else if (std.mem.eql(u8, name, "bundles")) {
+                sec = .bundles;
             } else {
                 sec = .other;
             }
@@ -157,6 +172,20 @@ pub fn parse(a: Allocator, toml: []const u8) !VersionCatalog {
                     }
                 }
             },
+            .bundles => {
+                const norm_k = try normalizeAlias(a, raw_key);
+                if (rhs[0] == '[' and rhs[rhs.len - 1] == ']') {
+                    const inner = rhs[1 .. rhs.len - 1];
+                    var refs: std.ArrayList([]const u8) = .empty;
+                    var it = std.mem.splitScalar(u8, inner, ',');
+                    while (it.next()) |item| {
+                        if (unquoteTomlStr(item)) |u| {
+                            try refs.append(a, try normalizeAlias(a, u));
+                        }
+                    }
+                    try raw_bundles.append(a, .{ .norm_key = norm_k, .refs = refs.items });
+                }
+            },
             .none, .other => {},
         }
     }
@@ -176,11 +205,19 @@ pub fn parse(a: Allocator, toml: []const u8) !VersionCatalog {
             .version = ver,
         });
     }
+    for (raw_bundles.items) |rb| {
+        var resolved_libs: std.ArrayList(CatalogLibrary) = .empty;
+        for (rb.refs) |ref_k| {
+            if (libraries.get(ref_k)) |lib| try resolved_libs.append(a, lib);
+        }
+        try bundles.put(rb.norm_key, resolved_libs.items);
+    }
 
     return .{
         .versions = versions,
         .libraries = libraries,
         .plugins = plugins,
+        .bundles = bundles,
     };
 }
 
@@ -307,6 +344,9 @@ test "VersionCatalog parses versions, libraries (ref, BOM-managed, module, short
         \\[plugins]
         \\kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
         \\ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
+        \\
+        \\[bundles]
+        \\networking = ["okhttp", "haze-blur"]
     ;
 
     const cat = try parse(a, sample);
@@ -337,4 +377,9 @@ test "VersionCatalog parses versions, libraries (ref, BOM-managed, module, short
     const ks = cat.lookupPlugin(a, "ksp").?;
     try testing.expectEqualStrings("com.google.devtools.ksp", ks.id);
     try testing.expectEqualStrings("2.3.12", ks.version.?);
+
+    const nb = cat.lookupBundle(a, "networking").?;
+    try testing.expectEqual(@as(usize, 2), nb.len);
+    try testing.expectEqualStrings("okhttp", nb[0].artifact);
+    try testing.expectEqualStrings("haze-blur", nb[1].artifact);
 }
