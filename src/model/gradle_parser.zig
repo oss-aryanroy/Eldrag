@@ -31,6 +31,7 @@ pub const Token = struct {
     text: []const u8,
     line: u32,
     col: u32,
+    single_quoted: bool = false,
 };
 
 pub const Lexer = struct {
@@ -80,7 +81,7 @@ pub const Lexer = struct {
 
             if (c == '"' or c == '\'') {
                 const str_val = try lex.readString(alloc, c);
-                try tokens.append(alloc, .{ .kind = .string, .text = str_val, .line = start_line, .col = start_col });
+                try tokens.append(alloc, .{ .kind = .string, .text = str_val, .line = start_line, .col = start_col, .single_quoted = (c == '\'') });
                 continue;
             }
             if (c == '`') {
@@ -207,8 +208,20 @@ const Parser = struct {
     idx: usize = 0,
     file_path: []const u8,
     catalog: ?*const version_catalog.VersionCatalog = null,
+    catalogs: ?*const std.StringHashMap(*const version_catalog.VersionCatalog) = null,
+    ext_vars_in: ?*const std.StringHashMap([]const u8) = null,
+    local_vars: std.StringHashMap([]const u8),
+    action_patches: std.StringHashMap(*model.ProjectPatch),
     diags: *diagnostics.DiagnosticBag,
     compat_issues: *std.ArrayList(model.CompatIssue),
+
+    fn lookupCatalog(self: *const Parser, name: []const u8) ?*const version_catalog.VersionCatalog {
+        if (self.catalogs) |map| {
+            if (map.get(name)) |c| return c;
+        }
+        if (std.mem.eql(u8, name, "libs")) return self.catalog;
+        return null;
+    }
 
     fn peek(self: *const Parser) Token {
         if (self.idx >= self.tokens.len) return self.tokens[self.tokens.len - 1];
@@ -306,13 +319,35 @@ const Parser = struct {
 
     fn expectStringOrIdentValue(self: *Parser) ?[]const u8 {
         const t = self.peek();
-        if (t.kind == .string or t.kind == .number) {
+        if (t.kind == .string) {
+            _ = self.next();
+            return interpolateString(self, t) catch t.text;
+        }
+        if (t.kind == .number) {
             _ = self.next();
             return t.text;
         }
         if (t.kind == .ident) {
             _ = self.next();
             return t.text;
+        }
+        return null;
+    }
+
+    fn lookupVar(self: *const Parser, raw_name: []const u8) ?[]const u8 {
+        const prefixes = [_][]const u8{ "rootProject.ext.", "project.ext.", "ext." };
+        var key = raw_name;
+        for (prefixes) |pref| {
+            if (std.mem.startsWith(u8, raw_name, pref)) {
+                key = raw_name[pref.len..];
+                break;
+            }
+        }
+        if (self.local_vars.get(raw_name)) |v| return v;
+        if (self.local_vars.get(key)) |v| return v;
+        if (self.ext_vars_in) |ev| {
+            if (ev.get(raw_name)) |v| return v;
+            if (ev.get(key)) |v| return v;
         }
         return null;
     }
@@ -367,6 +402,8 @@ pub fn parseSettings(
         .alloc = alloc,
         .tokens = tokens,
         .file_path = file_path,
+        .local_vars = std.StringHashMap([]const u8).init(alloc),
+        .action_patches = std.StringHashMap(*model.ProjectPatch).init(alloc),
         .diags = diags,
         .compat_issues = &out.compat_issues,
     };
@@ -459,6 +496,51 @@ pub fn parseSettings(
                     if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "repositories")) {
                         _ = p.next();
                         try parseRepositoriesBlock(&p, &out.shared_repos, false);
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "versionCatalogs")) {
+                        _ = p.next();
+                        if (p.matchKind(.lbrace)) {
+                            while (true) {
+                                p.skipSeps();
+                                const vt = p.peek();
+                                if (vt.kind == .eof or vt.kind == .rbrace) {
+                                    _ = p.matchKind(.rbrace);
+                                    break;
+                                }
+                                if (vt.kind != .ident) {
+                                    _ = p.next();
+                                    continue;
+                                }
+                                var cname = p.next().text;
+                                if ((std.mem.eql(u8, cname, "create") or std.mem.eql(u8, cname, "register") or std.mem.eql(u8, cname, "maybeCreate")) and p.matchKind(.lparen)) {
+                                    if (p.peek().kind == .string) cname = p.next().text;
+                                    while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                                    _ = p.matchKind(.rparen);
+                                }
+                                if (p.matchKind(.lbrace)) {
+                                    while (true) {
+                                        p.skipSeps();
+                                        if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                                            _ = p.matchKind(.rbrace);
+                                            break;
+                                        }
+                                        if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "from")) {
+                                            _ = p.next();
+                                            for (takeStatement(&p)) |ft| {
+                                                if (ft.kind == .string) {
+                                                    try out.version_catalogs.append(alloc, .{
+                                                        .key = try alloc.dupe(u8, cname),
+                                                        .val = try alloc.dupe(u8, ft.text),
+                                                    });
+                                                    break;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        p.skipUnknownStatement();
+                                    }
+                                }
+                            }
+                        }
                     } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "repositoriesMode")) {
                         _ = p.next();
                         p.skipUnknownStatement();
@@ -484,7 +566,16 @@ pub fn parseSettings(
 
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "includeBuild")) {
             _ = p.next();
-            p.skipUnknownStatement();
+            const has_paren = p.matchKind(.lparen);
+            if (p.peek().kind == .string) {
+                const inc_path = p.next().text;
+                if (inc_path.len > 0) try out.included_builds.append(alloc, try alloc.dupe(u8, inc_path));
+            }
+            if (has_paren) {
+                while (p.peek().kind != .rparen and p.peek().kind != .eof) _ = p.next();
+                _ = p.matchKind(.rparen);
+            }
+            if (p.peek().kind == .lbrace) p.skipBalanced(.lbrace, .rbrace);
             continue;
         }
 
@@ -515,6 +606,7 @@ pub const ParsedBuildScript = struct {
     allprojects_patch: model.ProjectPatch = .{},
     subprojects_patch: model.ProjectPatch = .{},
     ext_vars: std.StringHashMap([]const u8),
+    applied_scripts: std.ArrayList([]const u8) = .empty,
     compat_issues: std.ArrayList(model.CompatIssue) = .empty,
 
     pub fn init(alloc: Allocator) ParsedBuildScript {
@@ -530,7 +622,7 @@ pub fn parseBuildScript(
     file_path: []const u8,
     diags: *diagnostics.DiagnosticBag,
 ) !ParsedBuildScript {
-    return parseBuildScriptWithCatalog(alloc, content, file_path, null, diags);
+    return parseBuildScriptWithContext(alloc, content, file_path, null, null, diags);
 }
 
 pub fn parseBuildScriptWithCatalog(
@@ -540,6 +632,29 @@ pub fn parseBuildScriptWithCatalog(
     catalog: ?*const version_catalog.VersionCatalog,
     diags: *diagnostics.DiagnosticBag,
 ) !ParsedBuildScript {
+    return parseBuildScriptWithContext(alloc, content, file_path, catalog, null, diags);
+}
+
+pub fn parseBuildScriptWithContext(
+    alloc: Allocator,
+    content: []const u8,
+    file_path: []const u8,
+    catalog: ?*const version_catalog.VersionCatalog,
+    known_vars: ?*const std.StringHashMap([]const u8),
+    diags: *diagnostics.DiagnosticBag,
+) !ParsedBuildScript {
+    return parseBuildScriptWithCatalogs(alloc, content, file_path, catalog, null, known_vars, diags);
+}
+
+pub fn parseBuildScriptWithCatalogs(
+    alloc: Allocator,
+    content: []const u8,
+    file_path: []const u8,
+    catalog: ?*const version_catalog.VersionCatalog,
+    catalogs: ?*const std.StringHashMap(*const version_catalog.VersionCatalog),
+    known_vars: ?*const std.StringHashMap([]const u8),
+    diags: *diagnostics.DiagnosticBag,
+) !ParsedBuildScript {
     const tokens = try Lexer.tokenize(alloc, content);
     var result = ParsedBuildScript.init(alloc);
     var p: Parser = .{
@@ -547,12 +662,67 @@ pub fn parseBuildScriptWithCatalog(
         .tokens = tokens,
         .file_path = file_path,
         .catalog = catalog,
+        .catalogs = catalogs,
+        .ext_vars_in = known_vars,
+        .local_vars = std.StringHashMap([]const u8).init(alloc),
+        .action_patches = std.StringHashMap(*model.ProjectPatch).init(alloc),
         .diags = diags,
         .compat_issues = &result.compat_issues,
     };
 
     try parseBlockBody(&p, &result.project_patch, &result, false);
     return result;
+}
+
+/// Interpolates `$var` and `${expr}` in double-quoted strings (and Kotlin `.kts` strings).
+/// Leaves Groovy single-quoted `'...'` strings literal and leaves unknown placeholders intact
+/// so `$buildDir`, `$rootDir`, etc. continue flowing through unchanged.
+fn interpolateString(p: *const Parser, tok: Token) ![]const u8 {
+    if (tok.single_quoted and !std.mem.endsWith(u8, p.file_path, ".kts")) return tok.text;
+    const s = tok.text;
+    if (std.mem.indexOfScalar(u8, s, '$') == null) return s;
+
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var changed = false;
+    while (i < s.len) {
+        if (s[i] != '$') {
+            try out.append(p.alloc, s[i]);
+            i += 1;
+            continue;
+        }
+        if (i + 1 < s.len and s[i + 1] == '{') {
+            if (std.mem.indexOfScalarPos(u8, s, i + 2, '}')) |close| {
+                const expr = std.mem.trim(u8, s[i + 2 .. close], " \t");
+                if (p.lookupVar(expr)) |val| {
+                    try out.appendSlice(p.alloc, val);
+                    i = close + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            try out.append(p.alloc, s[i]);
+            i += 1;
+            continue;
+        }
+        var end = i + 1;
+        while (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_' or s[end] == '.')) : (end += 1) {}
+        if (end > i + 1) {
+            const name = std.mem.trimEnd(u8, s[i + 1 .. end], ".");
+            if (name.len > 0) {
+                if (p.lookupVar(name)) |val| {
+                    try out.appendSlice(p.alloc, val);
+                    i = i + 1 + name.len;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        try out.append(p.alloc, s[i]);
+        i += 1;
+    }
+    if (!changed) return s;
+    return try out.toOwnedSlice(p.alloc);
 }
 
 fn parseBlockBody(
@@ -572,12 +742,16 @@ fn parseBlockBody(
 
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "plugins")) {
             _ = p.next();
-            try parsePluginsBlock(p, target);
+            if (p.matchKind(.dot)) {
+                try parsePluginsDirective(p, target);
+            } else {
+                try parsePluginsBlock(p, target);
+            }
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "apply")) {
             _ = p.next();
-            try parseApplyStatement(p, target);
+            try parseApplyStatement(p, target, root_result);
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "group")) {
@@ -599,9 +773,18 @@ fn parseBlockBody(
             try parseRepositoriesBlock(p, &target.repositories, false);
             continue;
         }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "configurations")) {
+            _ = p.next();
+            try parseConfigurationsBlock(p, &target.resolution_strategy);
+            continue;
+        }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "dependencies")) {
             _ = p.next();
-            try parseDependenciesBlock(p, target);
+            if (p.matchKind(.dot)) {
+                try parseDependenciesDirective(p, target);
+            } else {
+                try parseDependenciesBlock(p, target);
+            }
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "java")) {
@@ -622,7 +805,12 @@ fn parseBlockBody(
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "kotlin")) {
             _ = p.next();
-            try parseKotlinBlock(p, &target.kotlin);
+            try parseKotlinBlock(p, &target.kotlin, target);
+            if (target.java.toolchain_version == null) {
+                if (target.kotlin.jvm_target) |jt| {
+                    if (std.fmt.parseInt(u16, jt, 10)) |rel| target.java.toolchain_version = rel else |_| {}
+                }
+            }
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "application")) {
@@ -667,6 +855,11 @@ fn parseBlockBody(
             }
             continue;
         }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "assetPack")) {
+            _ = p.next();
+            try parseAssetPackBlock(p, &target.android);
+            continue;
+        }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "test")) {
             _ = p.next();
             try parseTestBlock(p, target);
@@ -688,11 +881,40 @@ fn parseBlockBody(
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "ext")) {
             _ = p.next();
-            if (root_result) |rr| {
+            if (p.matchKind(.dot) and p.peek().kind == .ident) {
+                const k = p.next().text;
+                if (try readDottedOrScalarValue(p)) |v| {
+                    const resolved = p.lookupVar(v) orelse v;
+                    const key_dup = try p.alloc.dupe(u8, k);
+                    const val_dup = try p.alloc.dupe(u8, resolved);
+                    try p.local_vars.put(key_dup, val_dup);
+                    if (root_result) |rr| try rr.ext_vars.put(key_dup, val_dup);
+                } else {
+                    p.skipUnknownStatement();
+                }
+            } else if (root_result) |rr| {
                 try parseExtBlock(p, &rr.ext_vars);
             } else {
                 p.skipBalanced(.lbrace, .rbrace);
             }
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "extra") and p.peekAt(1).kind == .lbracket) {
+            _ = p.next();
+            _ = p.matchKind(.lbracket);
+            const k = if (p.peek().kind == .string) p.next().text else null;
+            _ = p.matchKind(.rbracket);
+            if (k) |key_s| {
+                if (try readDottedOrScalarValue(p)) |v| {
+                    const resolved = p.lookupVar(v) orelse v;
+                    const key_dup = try p.alloc.dupe(u8, key_s);
+                    const val_dup = try p.alloc.dupe(u8, resolved);
+                    try p.local_vars.put(key_dup, val_dup);
+                    if (root_result) |rr| try rr.ext_vars.put(key_dup, val_dup);
+                    continue;
+                }
+            }
+            p.skipUnknownStatement();
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "android")) {
@@ -733,16 +955,151 @@ fn parseBlockBody(
             p.skipUnknownStatement();
             continue;
         }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "composeCompiler")) {
+            _ = p.next();
+            try parseComposeCompilerBlock(p, &target.kotlin);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "secrets")) {
+            _ = p.next();
+            try parseSecretsBlock(p, &target.android);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "protobuf")) {
+            _ = p.next();
+            try parseProtobufBlock(p, &target.android);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "sqldelight")) {
+            _ = p.next();
+            try parseSqlDelightBlock(p, &target.android);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "extensions") and
+            p.peekAt(1).kind == .dot and p.peekAt(2).kind == .ident and std.mem.eql(u8, p.peekAt(2).text, "configure"))
+        {
+            _ = p.next(); // extensions
+            _ = p.next(); // .
+            _ = p.next(); // configure
+            var is_android_ext = false;
+            var is_pub_ext = false;
+            if (p.matchKind(.lt)) {
+                var depth: usize = 1;
+                while (depth > 0 and p.peek().kind != .eof) {
+                    const tk = p.next();
+                    if (tk.kind == .lt) {
+                        depth += 1;
+                    } else if (tk.kind == .gt) {
+                        depth -= 1;
+                    } else if (tk.kind == .ident) {
+                        if (isAndroidExtensionTypeName(tk.text)) is_android_ext = true;
+                        if (std.mem.eql(u8, tk.text, "PublishingExtension")) is_pub_ext = true;
+                    }
+                }
+            }
+            if (p.matchKind(.lparen)) {
+                var depth: usize = 1;
+                while (depth > 0 and p.peek().kind != .eof) {
+                    const tk = p.next();
+                    if (tk.kind == .lparen) {
+                        depth += 1;
+                    } else if (tk.kind == .rparen) {
+                        depth -= 1;
+                    } else if (tk.kind == .ident or tk.kind == .string) {
+                        if (isAndroidExtensionTypeName(tk.text) or std.mem.eql(u8, tk.text, "android")) is_android_ext = true;
+                        if (std.mem.eql(u8, tk.text, "PublishingExtension") or std.mem.eql(u8, tk.text, "publishing")) is_pub_ext = true;
+                    }
+                }
+            }
+            p.skipNewlines();
+            if (is_android_ext and p.peek().kind == .lbrace) {
+                try parseAndroidBlock(p, &target.android, &target.kotlin, target);
+            } else if (is_pub_ext and p.peek().kind == .lbrace) {
+                try parsePublishingBlock(p, &target.publish);
+            } else if (p.peek().kind == .lbrace) {
+                p.skipBalanced(.lbrace, .rbrace);
+            } else {
+                p.skipUnknownStatement();
+            }
+            continue;
+        }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "react")) {
             _ = p.next();
             target.android.is_react_native = true;
-            p.skipBalanced(.lbrace, .rbrace);
+            try parseReactBlock(p, &target.android.react);
             try p.recordCompatIssue(tok, "COMPAT_REACT_NATIVE", "React Native Gradle Plugin configuration block", "React Native autolinking & Hermes bundling execute via Tier 3 Ephemeral Gradle Bridge");
             continue;
         }
         if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "def") or std.mem.eql(u8, tok.text, "val"))) {
             _ = p.next();
-            p.skipUnknownStatement();
+            if (p.peek().kind == .ident and p.peekAt(1).kind == .eq) {
+                const name = p.next().text;
+                _ = p.next(); // '='
+                p.skipNewlines();
+                if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "Action")) {
+                    _ = p.next(); // Action
+                    if (p.matchKind(.lt)) {
+                        var depth: usize = 1;
+                        while (depth > 0 and p.peek().kind != .eof) {
+                            const tk = p.next();
+                            if (tk.kind == .lt) depth += 1 else if (tk.kind == .gt) depth -= 1;
+                        }
+                    }
+                    if (p.matchKind(.lparen)) {
+                        var depth: usize = 1;
+                        while (depth > 0 and p.peek().kind != .eof) {
+                            const tk = p.next();
+                            if (tk.kind == .lparen) depth += 1 else if (tk.kind == .rparen) depth -= 1;
+                        }
+                    }
+                    p.skipNewlines();
+                    if (p.matchKind(.lbrace)) {
+                        const action_patch = try p.alloc.create(model.ProjectPatch);
+                        action_patch.* = .{};
+                        try parseBlockBody(p, action_patch, null, true);
+                        try p.action_patches.put(try p.alloc.dupe(u8, name), action_patch);
+                        continue;
+                    }
+                }
+                const stmt = takeStatement(p);
+                if (stmt.len == 1 and (stmt[0].kind == .string or stmt[0].kind == .number or
+                    (stmt[0].kind == .ident and (std.mem.eql(u8, stmt[0].text, "true") or std.mem.eql(u8, stmt[0].text, "false")))))
+                {
+                    const val_raw = if (stmt[0].kind == .string) try interpolateString(p, stmt[0]) else stmt[0].text;
+                    const key_dup = try p.alloc.dupe(u8, name);
+                    const val_dup = try p.alloc.dupe(u8, val_raw);
+                    try p.local_vars.put(key_dup, val_dup);
+                    if (root_result) |rr| try rr.ext_vars.put(key_dup, val_dup);
+                } else if (stmt.len >= 1 and stmt[0].kind == .ident) {
+                    var chain: std.ArrayList(u8) = .empty;
+                    var valid_chain = true;
+                    for (stmt, 0..) |st, si| {
+                        if (si % 2 == 0) {
+                            if (st.kind != .ident) {
+                                valid_chain = false;
+                                break;
+                            }
+                            try chain.appendSlice(p.alloc, st.text);
+                        } else {
+                            if (st.kind != .dot) {
+                                valid_chain = false;
+                                break;
+                            }
+                            try chain.append(p.alloc, '.');
+                        }
+                    }
+                    if (valid_chain) {
+                        if (p.lookupVar(chain.items)) |val| {
+                            const key_dup = try p.alloc.dupe(u8, name);
+                            const val_dup = try p.alloc.dupe(u8, val);
+                            try p.local_vars.put(key_dup, val_dup);
+                            if (root_result) |rr| try rr.ext_vars.put(key_dup, val_dup);
+                        }
+                    }
+                }
+            } else {
+                p.skipUnknownStatement();
+            }
             continue;
         }
 
@@ -773,14 +1130,300 @@ fn noteToolVersion(p: *Parser, target: *model.ProjectPatch, kind: model.PluginKi
     const v = version orelse return;
     if (std.mem.indexOfScalar(u8, v, '$') != null) return;
     switch (kind) {
-        .kotlin_jvm, .kotlin_android, .kotlin_compose, .kotlin_kapt => {
+        .kotlin_jvm, .kotlin_android, .kotlin_multiplatform, .kotlin_compose, .kotlin_kapt, .kotlin_serialization => {
             if (target.kotlin.version == null) target.kotlin.version = try p.alloc.dupe(u8, v);
         },
         .ksp => {
             if (target.android.ksp_version == null) target.android.ksp_version = try p.alloc.dupe(u8, v);
         },
+        .sqldelight => {
+            if (target.android.sqldelight_version == null) target.android.sqldelight_version = try p.alloc.dupe(u8, v);
+        },
         else => {},
     }
+}
+
+fn isAndroidExtensionTypeName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "CommonExtension") or
+        std.mem.eql(u8, name, "ApplicationExtension") or
+        std.mem.eql(u8, name, "LibraryExtension") or
+        std.mem.eql(u8, name, "BaseExtension") or
+        std.mem.eql(u8, name, "TestedExtension");
+}
+
+fn parsePluginsDirective(p: *Parser, target: *model.ProjectPatch) anyerror!void {
+    if (p.peek().kind != .ident) {
+        p.skipUnknownStatement();
+        return;
+    }
+    const method = p.next().text;
+    if (std.mem.eql(u8, method, "withId")) {
+        var pid: ?[]const u8 = null;
+        var action_name: ?[]const u8 = null;
+        if (p.matchKind(.lparen)) {
+            p.skipNewlines();
+            pid = p.expectStringOrIdentValue();
+            while (p.peek().kind != .eof and p.peek().kind != .rparen) {
+                if (p.peek().kind == .comma or p.peek().kind == .newline) {
+                    _ = p.next();
+                    continue;
+                }
+                if (p.peek().kind == .ident and action_name == null) {
+                    action_name = p.next().text;
+                } else {
+                    _ = p.next();
+                }
+            }
+            _ = p.matchKind(.rparen);
+        } else {
+            pid = p.expectStringOrIdentValue();
+        }
+        p.skipNewlines();
+        var chosen_patch: ?*const model.ProjectPatch = null;
+        if (p.matchKind(.lbrace)) {
+            const patch = try p.alloc.create(model.ProjectPatch);
+            patch.* = .{};
+            try parseBlockBody(p, patch, null, true);
+            chosen_patch = patch;
+        } else if (action_name) |an| {
+            if (p.action_patches.get(an)) |existing| {
+                chosen_patch = existing;
+            }
+        }
+        if (pid) |id_str| {
+            if (chosen_patch) |cp| {
+                try target.plugin_patches.append(p.alloc, .{
+                    .plugin_id = try p.alloc.dupe(u8, id_str),
+                    .patch = cp,
+                });
+            }
+        }
+        return;
+    }
+    if (std.mem.eql(u8, method, "withType")) {
+        if (p.matchKind(.lt)) {
+            var depth: usize = 1;
+            while (depth > 0 and p.peek().kind != .eof) {
+                const tk = p.next();
+                if (tk.kind == .lt) depth += 1 else if (tk.kind == .gt) depth -= 1;
+            }
+        }
+        if (p.matchKind(.lparen)) {
+            var depth: usize = 1;
+            while (depth > 0 and p.peek().kind != .eof) {
+                const tk = p.next();
+                if (tk.kind == .lparen) depth += 1 else if (tk.kind == .rparen) depth -= 1;
+            }
+        }
+        p.skipNewlines();
+        if (p.peek().kind == .lbrace) p.skipBalanced(.lbrace, .rbrace);
+        return;
+    }
+    p.skipUnknownStatement();
+}
+
+fn parseDependenciesDirective(p: *Parser, target: *model.ProjectPatch) Allocator.Error!void {
+    if (p.peek().kind != .ident) {
+        p.skipUnknownStatement();
+        return;
+    }
+    const method = p.next().text;
+    if (std.mem.eql(u8, method, "add") and p.matchKind(.lparen)) {
+        p.skipNewlines();
+        const scope_str = if (p.peek().kind == .string) p.next().text else null;
+        p.skipNewlines();
+        _ = p.matchKind(.comma);
+        p.skipNewlines();
+        if (scope_str) |ss| {
+            var scope_opt: ?model.DepScope = model.DepScope.fromString(ss);
+            var variant_opt: ?[]const u8 = null;
+            if (scope_opt == null) {
+                if (variantConfiguration(ss)) |vc| {
+                    scope_opt = vc.scope;
+                    variant_opt = vc.variant;
+                }
+            }
+            if (scope_opt) |sc| {
+                const before = target.dependencies.items.len;
+                try parseDependencyEntry(p, target, sc);
+                if (variant_opt) |vq| {
+                    for (target.dependencies.items[before..]) |*d| d.variant = try p.alloc.dupe(u8, vq);
+                }
+            } else {
+                var depth: usize = 1;
+                while (depth > 0 and p.peek().kind != .eof) {
+                    const tk = p.next();
+                    if (tk.kind == .lparen) depth += 1 else if (tk.kind == .rparen) depth -= 1;
+                }
+                return;
+            }
+        }
+        p.skipNewlines();
+        while (p.peek().kind != .eof and p.peek().kind != .rparen and p.peek().kind != .newline and p.peek().kind != .rbrace) {
+            _ = p.next();
+        }
+        _ = p.matchKind(.rparen);
+        return;
+    }
+    p.skipUnknownStatement();
+}
+
+fn parseSqlDelightBoolProp(p: *Parser) bool {
+    if (p.matchKind(.dot)) {
+        if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
+            _ = p.next();
+        }
+    }
+    for (takeStatement(p)) |tk| {
+        if (boolValue(p, tk.text)) |b| return b;
+    }
+    return false;
+}
+
+fn parseSqlDelightStringProp(p: *Parser) !?[]const u8 {
+    if (p.matchKind(.dot)) {
+        if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
+            _ = p.next();
+        }
+    }
+    _ = p.matchKind(.eq);
+    var last_str: ?[]const u8 = null;
+    for (takeStatement(p)) |tk| {
+        if (tk.kind == .string) {
+            last_str = try p.alloc.dupe(u8, try interpolateString(p, tk));
+        }
+    }
+    return last_str;
+}
+
+fn parseSqlDelightBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var dbs: std.ArrayList(model.SqlDelightDatabaseSpec) = .empty;
+    try dbs.appendSlice(p.alloc, android.sqldelight_databases);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "databases")) {
+            _ = p.next();
+            if (!p.matchKind(.lbrace)) {
+                p.skipUnknownStatement();
+                continue;
+            }
+            while (true) {
+                p.skipSeps();
+                const dt = p.peek();
+                if (dt.kind == .eof or dt.kind == .rbrace) {
+                    _ = p.matchKind(.rbrace);
+                    break;
+                }
+                if (dt.kind != .ident and dt.kind != .string) {
+                    _ = p.next();
+                    continue;
+                }
+                var db_name = p.next().text;
+                if ((std.mem.eql(u8, db_name, "create") or std.mem.eql(u8, db_name, "register") or std.mem.eql(u8, db_name, "named")) and p.matchKind(.lparen)) {
+                    if (p.peek().kind == .string) db_name = p.next().text;
+                    while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                    _ = p.matchKind(.rparen);
+                }
+                if (!p.matchKind(.lbrace)) {
+                    p.skipUnknownStatement();
+                    continue;
+                }
+                var spec: model.SqlDelightDatabaseSpec = .{
+                    .name = try p.alloc.dupe(u8, db_name),
+                    .package_name = "",
+                };
+                var src_dirs: std.ArrayList([]const u8) = .empty;
+                while (true) {
+                    p.skipSeps();
+                    const ft = p.peek();
+                    if (ft.kind == .eof or ft.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (ft.kind == .ident) {
+                        const k = p.next().text;
+                        if (std.mem.eql(u8, k, "packageName")) {
+                            if (try parseSqlDelightStringProp(p)) |v| spec.package_name = v;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "schemaOutputDirectory")) {
+                            if (try parseSqlDelightStringProp(p)) |v| spec.schema_output_dir = v;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "dialect")) {
+                            if (p.matchKind(.lparen)) {
+                                p.skipNewlines();
+                                if (p.peek().kind == .string) {
+                                    spec.dialect = try p.alloc.dupe(u8, try interpolateString(p, p.next()));
+                                } else if (p.peek().kind == .ident) {
+                                    if (std.mem.eql(u8, p.peek().text, "rootProject") and p.peekAt(1).kind == .dot and p.lookupCatalog(p.peekAt(2).text) != null) {
+                                        _ = p.next();
+                                        _ = p.next();
+                                    }
+                                    if (p.lookupCatalog(p.peek().text) != null) {
+                                        if (try readDottedChain(p)) |cd| {
+                                            if (std.mem.indexOfScalar(u8, cd, '.')) |d1| {
+                                                if (p.lookupCatalog(cd[0..d1])) |cat| {
+                                                    if (cat.lookupLibrary(p.alloc, cd[d1 + 1 ..])) |lib| {
+                                                        spec.dialect = try std.fmt.allocPrint(p.alloc, "{s}:{s}:{s}", .{ lib.group, lib.artifact, lib.version });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                                _ = p.matchKind(.rparen);
+                            } else {
+                                if (try parseSqlDelightStringProp(p)) |v| spec.dialect = v;
+                            }
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "srcDirs")) {
+                            if (p.matchKind(.dot)) {
+                                if (p.peek().kind == .ident) _ = p.next();
+                            }
+                            for (takeStatement(p)) |tk| {
+                                if (tk.kind == .string) try src_dirs.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+                            }
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "deriveSchemaFromMigrations")) {
+                            spec.derive_schema_from_migrations = parseSqlDelightBoolProp(p);
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "generateAsync")) {
+                            spec.generate_async = parseSqlDelightBoolProp(p);
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "treatNullAsUnknownForEquality")) {
+                            spec.treat_null_as_unknown_for_equality = parseSqlDelightBoolProp(p);
+                            continue;
+                        }
+                        if (std.mem.eql(u8, k, "expandSelectStar")) {
+                            spec.expand_select_star = parseSqlDelightBoolProp(p);
+                            continue;
+                        }
+                    }
+                    p.skipUnknownStatement();
+                }
+                if (src_dirs.items.len > 0) spec.src_dirs = src_dirs.items;
+                if (spec.package_name.len > 0) try dbs.append(p.alloc, spec);
+            }
+            continue;
+        }
+        p.skipUnknownStatement();
+    }
+    android.sqldelight_databases = dbs.items;
 }
 
 fn parsePluginsBlock(p: *Parser, target: *model.ProjectPatch) !void {
@@ -919,25 +1562,34 @@ fn parsePluginsBlock(p: *Parser, target: *model.ProjectPatch) !void {
                 }
             }
             if (catalog_dotted) |cd| {
-                if (p.catalog != null and std.mem.startsWith(u8, cd, "libs.plugins.")) {
-                    if (p.catalog.?.lookupPlugin(p.alloc, cd["libs.plugins.".len..])) |cp| {
-                        try noteToolVersion(p, target, model.PluginKind.fromId(cp.id), cp.version);
+                if (std.mem.indexOfScalar(u8, cd, '.')) |d1| {
+                    const cname = cd[0..d1];
+                    const rest = cd[d1 + 1 ..];
+                    if (std.mem.startsWith(u8, rest, "plugins.")) {
+                        if (p.lookupCatalog(cname)) |cat| {
+                            if (cat.lookupPlugin(p.alloc, rest["plugins.".len..])) |cp| {
+                                try noteToolVersion(p, target, model.PluginKind.fromId(cp.id), cp.version);
+                            }
+                        }
                     }
                 }
             }
             if (apply_enabled) {
                 if (catalog_dotted) |cd| {
-                    if (std.mem.startsWith(u8, cd, "libs.plugins.")) {
-                        if (p.catalog) |cat| {
-                            const alias_path = cd["libs.plugins.".len..];
-                            if (cat.lookupPlugin(p.alloc, alias_path)) |cp| {
-                                const kind = model.PluginKind.fromId(cp.id);
-                                try target.addPlugin(p.alloc, .{
-                                    .kind = kind,
-                                    .id = try p.alloc.dupe(u8, cp.id),
-                                    .version = if (cp.version) |v| try p.alloc.dupe(u8, v) else null,
-                                });
-                                continue;
+                    if (std.mem.indexOfScalar(u8, cd, '.')) |d1| {
+                        const cname = cd[0..d1];
+                        const rest = cd[d1 + 1 ..];
+                        if (std.mem.startsWith(u8, rest, "plugins.")) {
+                            if (p.lookupCatalog(cname)) |cat| {
+                                if (cat.lookupPlugin(p.alloc, rest["plugins.".len..])) |cp| {
+                                    const kind = model.PluginKind.fromId(cp.id);
+                                    try target.addPlugin(p.alloc, .{
+                                        .kind = kind,
+                                        .id = try p.alloc.dupe(u8, cp.id),
+                                        .version = if (cp.version) |v| try p.alloc.dupe(u8, v) else null,
+                                    });
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -955,7 +1607,7 @@ fn parsePluginsBlock(p: *Parser, target: *model.ProjectPatch) !void {
     }
 }
 
-fn parseApplyStatement(p: *Parser, target: *model.ProjectPatch) !void {
+fn parseApplyStatement(p: *Parser, target: *model.ProjectPatch, root_result: ?*ParsedBuildScript) !void {
     const start_tok = p.peek();
     const has_paren = p.matchKind(.lparen);
     if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "plugin")) {
@@ -968,10 +1620,34 @@ fn parseApplyStatement(p: *Parser, target: *model.ProjectPatch) !void {
                     .id = try p.alloc.dupe(u8, pid),
                 });
                 if (has_paren) _ = p.matchKind(.rparen);
-                if (kind == .react_native or kind == .android_app or kind == .android_lib or kind == .kotlin_android or kind == .google_services) {
+                return;
+            }
+        }
+    }
+    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "from")) {
+        _ = p.next();
+        if (p.matchKind(.eq) or p.matchKind(.colon)) {
+            var from_path: ?[]const u8 = null;
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "file")) {
+                _ = p.next();
+                if (p.matchKind(.lparen)) {
+                    if (p.peek().kind == .string) from_path = try interpolateString(p, p.next());
+                    _ = p.matchKind(.rparen);
+                }
+            } else if (p.peek().kind == .string) {
+                from_path = try interpolateString(p, p.next());
+            }
+            if (has_paren) {
+                while (p.peek().kind != .rparen and p.peek().kind != .eof) _ = p.next();
+                _ = p.matchKind(.rparen);
+            }
+            if (from_path) |fp_val| {
+                if (fp_val.len > 0) {
+                    if (root_result) |rr| {
+                        try rr.applied_scripts.append(p.alloc, try p.alloc.dupe(u8, fp_val));
+                    }
                     return;
                 }
-                return;
             }
         }
     }
@@ -1035,6 +1711,252 @@ fn parseBuildCacheBlock(p: *Parser, out: *?model.RemoteCache) !void {
     }
 }
 
+fn parseRepoContentBlock(p: *Parser, cf: *model.RepoContentFilter, is_maven_content: bool) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var ig: std.ArrayList([]const u8) = .empty;
+    try ig.appendSlice(p.alloc, cf.include_groups);
+    var eg: std.ArrayList([]const u8) = .empty;
+    try eg.appendSlice(p.alloc, cf.exclude_groups);
+    var ir: std.ArrayList([]const u8) = .empty;
+    try ir.appendSlice(p.alloc, cf.include_group_by_regex);
+    var im: std.ArrayList([]const u8) = .empty;
+    try im.appendSlice(p.alloc, cf.include_modules);
+    var em: std.ArrayList([]const u8) = .empty;
+    try em.appendSlice(p.alloc, cf.exclude_modules);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (is_maven_content or std.mem.eql(u8, k, "releasesOnly") or std.mem.eql(u8, k, "snapshotsOnly")) {
+                if (std.mem.eql(u8, k, "releasesOnly")) cf.releases_only = true;
+                if (std.mem.eql(u8, k, "snapshotsOnly")) cf.snapshots_only = true;
+                _ = takeStatement(p);
+                continue;
+            }
+            if (std.mem.eql(u8, k, "includeGroup")) {
+                for (takeStatement(p)) |tk| if (tk.kind == .string) try ig.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                continue;
+            }
+            if (std.mem.eql(u8, k, "excludeGroup")) {
+                for (takeStatement(p)) |tk| if (tk.kind == .string) try eg.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                continue;
+            }
+            if (std.mem.eql(u8, k, "includeGroupByRegex")) {
+                for (takeStatement(p)) |tk| if (tk.kind == .string) try ir.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                continue;
+            }
+            if (std.mem.eql(u8, k, "includeModule")) {
+                var g: ?[]const u8 = null;
+                var m: ?[]const u8 = null;
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind != .string) continue;
+                    if (g == null) g = tk.text else m = tk.text;
+                }
+                if (g != null and m != null) try im.append(p.alloc, try std.fmt.allocPrint(p.alloc, "{s}:{s}", .{ g.?, m.? }));
+                continue;
+            }
+            if (std.mem.eql(u8, k, "excludeModule")) {
+                var g: ?[]const u8 = null;
+                var m: ?[]const u8 = null;
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind != .string) continue;
+                    if (g == null) g = tk.text else m = tk.text;
+                }
+                if (g != null and m != null) try em.append(p.alloc, try std.fmt.allocPrint(p.alloc, "{s}:{s}", .{ g.?, m.? }));
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    cf.include_groups = ig.items;
+    cf.exclude_groups = eg.items;
+    cf.include_group_by_regex = ir.items;
+    cf.include_modules = im.items;
+    cf.exclude_modules = em.items;
+}
+
+fn parseConfigurationsBlock(p: *Parser, strat: *model.ResolutionStrategy) !void {
+    if (p.matchKind(.dot)) {
+        const call = p.peek().text;
+        if (std.mem.eql(u8, call, "all") or std.mem.eql(u8, call, "configureEach")) {
+            _ = p.next();
+            if (p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    const tok = p.peek();
+                    if (tok.kind == .eof or tok.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (tok.kind == .ident and std.mem.eql(u8, tok.text, "resolutionStrategy")) {
+                        _ = p.next();
+                        try parseResolutionStrategyBlock(p, strat);
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+            }
+            return;
+        }
+        p.skipUnknownStatement();
+        return;
+    }
+    if (p.matchKind(.lbrace)) {
+        while (true) {
+            p.skipSeps();
+            const tok = p.peek();
+            if (tok.kind == .eof or tok.kind == .rbrace) {
+                _ = p.matchKind(.rbrace);
+                break;
+            }
+            if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "all") or std.mem.eql(u8, tok.text, "configureEach"))) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        const it = p.peek();
+                        if (it.kind == .eof or it.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (it.kind == .ident and std.mem.eql(u8, it.text, "resolutionStrategy")) {
+                            _ = p.next();
+                            try parseResolutionStrategyBlock(p, strat);
+                            continue;
+                        }
+                        p.skipUnknownStatement();
+                    }
+                }
+                continue;
+            }
+            p.skipUnknownStatement();
+        }
+    } else {
+        p.skipUnknownStatement();
+    }
+}
+
+fn parseResolutionStrategyBlock(p: *Parser, strat: *model.ResolutionStrategy) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var forced: std.ArrayList(model.ExternalDep) = .empty;
+    try forced.appendSlice(p.alloc, strat.forced_versions);
+    var subs: std.ArrayList(model.DepSubstitution) = .empty;
+    try subs.appendSlice(p.alloc, strat.substitutions);
+    var rules: std.ArrayList(model.EachDepRule) = .empty;
+    try rules.appendSlice(p.alloc, strat.each_dep_rules);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "force")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) {
+                        if (model.parseCoordSpec(p.alloc, tk.text) catch null) |ext| {
+                            try forced.append(p.alloc, ext);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "failOnVersionConflict")) {
+                strat.fail_on_version_conflict = true;
+                _ = takeStatement(p);
+                continue;
+            }
+            if (std.mem.eql(u8, k, "dependencySubstitution") and p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    const st = p.peek();
+                    if (st.kind == .eof or st.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (st.kind == .ident and std.mem.eql(u8, st.text, "substitute")) {
+                        _ = p.next();
+                        var from_ga: ?[]const u8 = null;
+                        var to_ext: ?model.ExternalDep = null;
+                        var to_proj: ?[]const u8 = null;
+                        const toks = takeStatement(p);
+                        var ti: usize = 0;
+                        var after_using = false;
+                        while (ti < toks.len) : (ti += 1) {
+                            if (toks[ti].kind == .ident and std.mem.eql(u8, toks[ti].text, "using")) {
+                                after_using = true;
+                            } else if (toks[ti].kind == .ident and std.mem.eql(u8, toks[ti].text, "project")) {
+                                var j = ti + 1;
+                                while (j < toks.len and toks[j].kind != .string) : (j += 1) {}
+                                if (j < toks.len) to_proj = try model.normalizeProjectPath(p.alloc, toks[j].text);
+                            } else if (toks[ti].kind == .string) {
+                                if (!after_using and from_ga == null) {
+                                    from_ga = try p.alloc.dupe(u8, toks[ti].text);
+                                } else if (after_using and to_proj == null and to_ext == null) {
+                                    if (model.parseCoordSpec(p.alloc, toks[ti].text) catch null) |ex| to_ext = ex;
+                                }
+                            }
+                        }
+                        if (from_ga) |fg| {
+                            if (to_ext != null or to_proj != null) {
+                                try subs.append(p.alloc, .{ .from_ga = fg, .to_external = to_ext, .to_project = to_proj });
+                            }
+                        }
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "eachDependency") and p.matchKind(.lbrace)) {
+                var rule: model.EachDepRule = .{};
+                var depth: usize = 1;
+                while (depth > 0 and p.peek().kind != .eof) {
+                    const rt = p.next();
+                    if (rt.kind == .lbrace) depth += 1
+                    else if (rt.kind == .rbrace) depth -= 1
+                    else if (rt.kind == .ident and std.mem.eql(u8, rt.text, "group")) {
+                        if (p.matchKind(.eq)) _ = p.matchKind(.eq);
+                        if (p.peek().kind == .string) rule.match_group = try p.alloc.dupe(u8, p.next().text);
+                    } else if (rt.kind == .ident and std.mem.eql(u8, rt.text, "name")) {
+                        if (p.matchKind(.eq)) _ = p.matchKind(.eq);
+                        if (p.peek().kind == .string) rule.match_name = try p.alloc.dupe(u8, p.next().text);
+                    } else if (rt.kind == .ident and std.mem.eql(u8, rt.text, "useVersion")) {
+                        _ = p.matchKind(.lparen);
+                        if (p.peek().kind == .string) rule.use_version = try p.alloc.dupe(u8, p.next().text);
+                        _ = p.matchKind(.rparen);
+                    } else if (rt.kind == .ident and std.mem.eql(u8, rt.text, "useTarget")) {
+                        _ = p.matchKind(.lparen);
+                        if (p.peek().kind == .string) rule.use_target = try p.alloc.dupe(u8, p.next().text);
+                        _ = p.matchKind(.rparen);
+                    }
+                }
+                if (rule.use_version != null or rule.use_target != null) {
+                    try rules.append(p.alloc, rule);
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    strat.forced_versions = forced.items;
+    strat.substitutions = subs.items;
+    strat.each_dep_rules = rules.items;
+}
+
 fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), publishing: bool) !void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
@@ -1053,7 +1975,29 @@ fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), pub
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "mavenCentral")) {
             _ = p.next();
             if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
-            try appendUniqueRepo(p.alloc, repos, model.RepoSpec.mavenCentral());
+            var repo = model.RepoSpec.mavenCentral();
+            if (p.matchKind(.lbrace)) {
+                var cf: model.RepoContentFilter = .{};
+                var has_cf = false;
+                while (true) {
+                    p.skipSeps();
+                    if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "content")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, false);
+                        has_cf = true;
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "mavenContent")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, true);
+                        has_cf = true;
+                    } else p.skipUnknownStatement();
+                }
+                if (has_cf) repo.content = cf;
+            }
+            try appendUniqueRepo(p.alloc, repos, repo);
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "mavenLocal")) {
@@ -1065,7 +2009,29 @@ fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), pub
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "google")) {
             _ = p.next();
             if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
-            try appendUniqueRepo(p.alloc, repos, model.RepoSpec.google());
+            var repo = model.RepoSpec.google();
+            if (p.matchKind(.lbrace)) {
+                var cf: model.RepoContentFilter = .{};
+                var has_cf = false;
+                while (true) {
+                    p.skipSeps();
+                    if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "content")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, false);
+                        has_cf = true;
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "mavenContent")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, true);
+                        has_cf = true;
+                    } else p.skipUnknownStatement();
+                }
+                if (has_cf) repo.content = cf;
+            }
+            try appendUniqueRepo(p.alloc, repos, repo);
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "gradlePluginPortal")) {
@@ -1073,11 +2039,41 @@ fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), pub
             if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
             continue;
         }
-        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "maven")) {
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "flatDir")) {
+            _ = p.next();
+            if (p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (p.peek().kind == .ident and (std.mem.eql(u8, p.peek().text, "dirs") or std.mem.eql(u8, p.peek().text, "dir"))) {
+                        _ = p.next();
+                        for (takeStatement(p)) |dt| {
+                            if (dt.kind == .string) {
+                                try appendUniqueRepo(p.alloc, repos, .{
+                                    .kind = .flat_dir,
+                                    .url = try p.alloc.dupe(u8, dt.text),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+            }
+            continue;
+        }
+        if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "maven") or std.mem.eql(u8, tok.text, "ivy"))) {
+            const is_ivy = std.mem.eql(u8, tok.text, "ivy");
             _ = p.next();
             var url_found: ?[]const u8 = null;
             var credentials: ?model.RepoCredentials = null;
             var repo_name: ?[]const u8 = null;
+            var ivy_pat: ?[]const u8 = null;
+            var cf: model.RepoContentFilter = .{};
+            var has_cf = false;
             var named_after_repo = false;
             if (p.matchKind(.lparen)) {
                 while (p.peek().kind != .rparen and p.peek().kind != .eof) {
@@ -1108,6 +2104,31 @@ fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), pub
                     } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "credentials")) {
                         _ = p.next();
                         credentials = try parseCredentials(p, &named_after_repo);
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "content")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, false);
+                        has_cf = true;
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "mavenContent")) {
+                        _ = p.next();
+                        try parseRepoContentBlock(p, &cf, true);
+                        has_cf = true;
+                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "patternLayout")) {
+                        _ = p.next();
+                        if (p.matchKind(.lbrace)) {
+                            while (true) {
+                                p.skipSeps();
+                                if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                                    _ = p.matchKind(.rbrace);
+                                    break;
+                                }
+                                if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "artifact")) {
+                                    _ = p.next();
+                                    for (takeStatement(p)) |at| {
+                                        if (at.kind == .string) ivy_pat = try p.alloc.dupe(u8, at.text);
+                                    }
+                                } else p.skipUnknownStatement();
+                            }
+                        }
                     } else if (p.peek().kind == .lbrace) {
                         p.skipBalanced(.lbrace, .rbrace);
                     } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "authentication")) {
@@ -1127,9 +2148,12 @@ fn parseRepositoriesBlock(p: *Parser, repos: *std.ArrayList(model.RepoSpec), pub
             if (url_found) |u| {
                 const clean = std.mem.trimEnd(u8, u, "/");
                 try appendUniqueRepo(p.alloc, repos, .{
-                    .kind = .maven_url,
+                    .kind = if (is_ivy) .ivy else .maven_url,
                     .url = try p.alloc.dupe(u8, clean),
+                    .name = if (repo_name) |rn| try p.alloc.dupe(u8, rn) else null,
                     .credentials = credentials,
+                    .content = if (has_cf) cf else null,
+                    .ivy_pattern = ivy_pat,
                 });
             }
             continue;
@@ -1641,14 +2665,20 @@ fn isAndroidPatch(target: *const model.ProjectPatch) bool {
     return false;
 }
 
-/// `freeImplementation`, `stagingApi`, `freeDebugRuntimeOnly`.
+/// `freeImplementation`, `stagingApi`, `freeDebugRuntimeOnly`, `debugKsp`, `releaseKapt`.
 fn variantConfiguration(name: []const u8) ?struct { variant: []const u8, scope: model.DepScope } {
     if (std.mem.startsWith(u8, name, "test") or std.mem.startsWith(u8, name, "androidTest")) return null;
     const suffixes = [_]struct { []const u8, model.DepScope }{
+        .{ "AndroidTestImplementation", .android_test_implementation },
+        .{ "AnnotationProcessor", .annotation_processor },
+        .{ "TestImplementation", .test_implementation },
+        .{ "CompileOnlyApi", .compile_only_api },
         .{ "Implementation", .implementation },
-        .{ "Api", .api },
         .{ "CompileOnly", .compile_only },
         .{ "RuntimeOnly", .runtime_only },
+        .{ "Kapt", .kapt },
+        .{ "Ksp", .ksp },
+        .{ "Api", .api },
     };
     for (suffixes) |sfx| {
         if (name.len > sfx[0].len and std.mem.endsWith(u8, name, sfx[0])) {
@@ -1663,8 +2693,118 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
     if (has_paren) p.skipNewlines();
 
     var dep_decl: ?model.DependencyDecl = null;
+    var extra_decls: std.ArrayList(model.DependencyDecl) = .empty;
 
-    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "project")) {
+    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "fileTree")) {
+        _ = p.next();
+        var dir: []const u8 = ".";
+        var includes: std.ArrayList([]const u8) = .empty;
+        var excludes: std.ArrayList([]const u8) = .empty;
+        if (p.matchKind(.lparen)) {
+            var depth: usize = 1;
+            var mode: enum { none, dir, include, exclude } = .none;
+            while (depth > 0 and p.peek().kind != .eof) {
+                const tk = p.next();
+                switch (tk.kind) {
+                    .lparen => depth += 1,
+                    .rparen => depth -= 1,
+                    .ident => {
+                        if (std.mem.eql(u8, tk.text, "dir")) mode = .dir
+                        else if (std.mem.eql(u8, tk.text, "include") or std.mem.eql(u8, tk.text, "includes")) mode = .include
+                        else if (std.mem.eql(u8, tk.text, "exclude") or std.mem.eql(u8, tk.text, "excludes")) mode = .exclude
+                        else if (std.mem.eql(u8, tk.text, "to") or std.mem.eql(u8, tk.text, "listOf") or std.mem.eql(u8, tk.text, "arrayOf") or std.mem.eql(u8, tk.text, "mapOf")) {}
+                    },
+                    .string => {
+                        const s = try interpolateString(p, tk);
+                        if (std.mem.eql(u8, s, "dir")) mode = .dir
+                        else if (std.mem.eql(u8, s, "include") or std.mem.eql(u8, s, "includes")) mode = .include
+                        else if (std.mem.eql(u8, s, "exclude") or std.mem.eql(u8, s, "excludes")) mode = .exclude
+                        else switch (mode) {
+                            .none, .dir => {
+                                dir = try p.alloc.dupe(u8, s);
+                                if (mode == .dir) mode = .none;
+                            },
+                            .include => try includes.append(p.alloc, try p.alloc.dupe(u8, s)),
+                            .exclude => try excludes.append(p.alloc, try p.alloc.dupe(u8, s)),
+                        }
+                    },
+                    .rbracket => if (mode == .include or mode == .exclude) {
+                        mode = .none;
+                    },
+                    else => {},
+                }
+            }
+        } else if (p.peek().kind == .string) {
+            dir = try p.alloc.dupe(u8, try interpolateString(p, p.next()));
+        }
+        if (p.peek().kind == .lbrace) {
+            _ = p.next();
+            while (true) {
+                p.skipSeps();
+                if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                    _ = p.matchKind(.rbrace);
+                    break;
+                }
+                if (p.peek().kind == .ident) {
+                    const k = p.next().text;
+                    const is_inc = std.mem.eql(u8, k, "include");
+                    const is_exc = std.mem.eql(u8, k, "exclude");
+                    if (is_inc or is_exc) {
+                        for (takeStatement(p)) |st| {
+                            if (st.kind == .string) {
+                                const sv = try p.alloc.dupe(u8, try interpolateString(p, st));
+                                if (is_inc) try includes.append(p.alloc, sv) else try excludes.append(p.alloc, sv);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                p.skipUnknownStatement();
+            }
+        }
+        dep_decl = .{
+            .scope = scope,
+            .target = .{ .local_file_tree = .{
+                .dir = dir,
+                .includes = includes.items,
+                .excludes = excludes.items,
+            } },
+        };
+        if (has_paren) _ = p.matchKind(.rparen);
+        try target.dependencies.append(p.alloc, dep_decl.?);
+        return;
+    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "files")) {
+        _ = p.next();
+        const fp_paren = p.matchKind(.lparen);
+        while (p.peek().kind != .eof) {
+            if (fp_paren and p.peek().kind == .rparen) {
+                _ = p.next();
+                break;
+            }
+            if (!fp_paren and (p.peek().kind == .newline or p.peek().kind == .semi or p.peek().kind == .rbrace)) break;
+            if (p.peek().kind == .string) {
+                const sv = try p.alloc.dupe(u8, try interpolateString(p, p.next()));
+                try extra_decls.append(p.alloc, .{
+                    .scope = scope,
+                    .target = .{ .local_file = sv },
+                });
+            } else {
+                _ = p.next();
+            }
+        }
+        if (has_paren) _ = p.matchKind(.rparen);
+        for (extra_decls.items) |ed| try target.dependencies.append(p.alloc, ed);
+        return;
+    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "testFixtures")) {
+        _ = p.next();
+        const tf_paren = p.matchKind(.lparen);
+        const before = target.dependencies.items.len;
+        try parseDependencyEntry(p, target, scope);
+        for (target.dependencies.items[before..]) |*d| d.is_test_fixtures = true;
+        if (tf_paren) _ = p.matchKind(.rparen);
+        if (has_paren) _ = p.matchKind(.rparen);
+        return;
+    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "project")) {
         _ = p.next();
         var proj_str: ?[]const u8 = null;
         if (p.matchKind(.lparen)) {
@@ -1709,13 +2849,22 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
             };
         }
     } else if (p.peek().kind == .ident and (std.mem.eql(u8, p.peek().text, "platform") or std.mem.eql(u8, p.peek().text, "enforcedPlatform"))) {
+        const is_enforced = std.mem.eql(u8, p.peek().text, "enforcedPlatform");
         _ = p.next();
         if (p.matchKind(.lparen)) {
-            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "libs")) {
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "rootProject") and
+                p.peekAt(1).kind == .dot and p.lookupCatalog(p.peekAt(2).text) != null)
+            {
+                _ = p.next();
+                _ = p.next();
+            }
+            if (p.peek().kind == .ident and p.lookupCatalog(p.peek().text) != null) {
                 if (try readDottedChain(p)) |cd| {
-                    if (std.mem.startsWith(u8, cd, "libs.")) {
-                        if (p.catalog) |cat| {
-                            if (cat.lookupLibrary(p.alloc, cd["libs.".len..])) |lib| {
+                    if (std.mem.indexOfScalar(u8, cd, '.')) |d1| {
+                        const cname = cd[0..d1];
+                        const rest = cd[d1 + 1 ..];
+                        if (p.lookupCatalog(cname)) |cat| {
+                            if (cat.lookupLibrary(p.alloc, rest)) |lib| {
                                 dep_decl = .{
                                     .scope = scope,
                                     .target = .{ .external = .{
@@ -1723,6 +2872,7 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
                                         .artifact = try p.alloc.dupe(u8, lib.artifact),
                                         .version = try p.alloc.dupe(u8, lib.version),
                                         .is_platform = true,
+                                        .is_enforced_platform = is_enforced,
                                     } },
                                 };
                             }
@@ -1733,17 +2883,42 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
                 if (model.parseCoordSpec(p.alloc, coord)) |ext_val| {
                     var ext = ext_val;
                     ext.is_platform = true;
+                    ext.is_enforced_platform = is_enforced;
                     dep_decl = .{ .scope = scope, .target = .{ .external = ext } };
                 } else |_| {}
             }
             _ = p.matchKind(.rparen);
         }
-    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "libs")) {
+    } else if (p.peek().kind == .ident and (p.lookupCatalog(p.peek().text) != null or
+        (std.mem.eql(u8, p.peek().text, "rootProject") and p.peekAt(1).kind == .dot and p.lookupCatalog(p.peekAt(2).text) != null)))
+    {
+        if (std.mem.eql(u8, p.peek().text, "rootProject")) {
+            _ = p.next();
+            _ = p.next();
+        }
         const tok = p.peek();
         if (try readDottedChain(p)) |cd| {
-            if (std.mem.startsWith(u8, cd, "libs.")) {
-                if (p.catalog) |cat| {
-                    if (cat.lookupLibrary(p.alloc, cd["libs.".len..])) |lib| {
+            if (std.mem.indexOfScalar(u8, cd, '.')) |d1| {
+                const cname = cd[0..d1];
+                const rest = cd[d1 + 1 ..];
+                if (p.lookupCatalog(cname)) |cat| {
+                    if (std.mem.startsWith(u8, rest, "bundles.")) {
+                        if (cat.lookupBundle(p.alloc, rest["bundles.".len..])) |libs| {
+                            for (libs) |lib| {
+                                try extra_decls.append(p.alloc, .{
+                                    .scope = scope,
+                                    .target = .{ .external = .{
+                                        .group = try p.alloc.dupe(u8, lib.group),
+                                        .artifact = try p.alloc.dupe(u8, lib.artifact),
+                                        .version = try p.alloc.dupe(u8, lib.version),
+                                    } },
+                                });
+                            }
+                            if (has_paren) _ = p.matchKind(.rparen);
+                            for (extra_decls.items) |ed| try target.dependencies.append(p.alloc, ed);
+                            return;
+                        }
+                    } else if (cat.lookupLibrary(p.alloc, rest)) |lib| {
                         dep_decl = .{
                             .scope = scope,
                             .target = .{ .external = .{
@@ -1761,12 +2936,13 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
             try p.recordCompatIssue(tok, "COMPAT_DEP_EXPR", msg, "version catalogs / custom expressions require Tier 2 Gradle Tooling Bridge");
         }
     } else if (p.peek().kind == .string) {
-        const coord_str = p.next().text;
+        const coord_tok = p.next();
+        const coord_str = try interpolateString(p, coord_tok);
         if (model.parseCoordSpec(p.alloc, coord_str)) |ext| {
             dep_decl = .{ .scope = scope, .target = .{ .external = ext } };
         } else |_| {
             const msg = try std.fmt.allocPrint(p.alloc, "invalid dependency coordinate '{s}'", .{coord_str});
-            try p.recordCompatIssue(p.peek(), "COMPAT_DEP_COORD", msg, "expected group:artifact:version");
+            try p.recordCompatIssue(coord_tok, "COMPAT_DEP_COORD", msg, "expected group:artifact:version");
         }
     } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "group")) {
         // Groovy map syntax: implementation group: '...', name: '...', version: '...'
@@ -1805,8 +2981,11 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
         _ = p.matchKind(.rparen);
     }
 
-    // Optional trailing { exclude(...) } block
+    // Optional trailing { exclude(...); version { strictly/require/prefer/reject(...) } } block
     var exclusions: std.ArrayList(model.Exclusion) = .empty;
+    var strict_ver: ?[]const u8 = null;
+    var fallback_ver: ?[]const u8 = null;
+    var rejected_vers: std.ArrayList([]const u8) = .empty;
     if (p.peek().kind == .lbrace) {
         _ = p.next();
         while (true) {
@@ -1814,6 +2993,50 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
             if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
                 _ = p.matchKind(.rbrace);
                 break;
+            }
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "version")) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (p.peek().kind == .ident) {
+                            const vk = p.next().text;
+                            const is_strict = std.mem.eql(u8, vk, "strictly");
+                            const is_req = std.mem.eql(u8, vk, "require");
+                            const is_pref = std.mem.eql(u8, vk, "prefer");
+                            const is_rej = std.mem.eql(u8, vk, "reject");
+                            if (is_strict or is_req or is_pref or is_rej) {
+                                const vp = p.matchKind(.lparen);
+                                while (p.peek().kind != .eof and p.peek().kind != .newline and p.peek().kind != .semi and p.peek().kind != .rbrace) {
+                                    if (vp and p.peek().kind == .rparen) {
+                                        _ = p.next();
+                                        break;
+                                    }
+                                    if (p.peek().kind == .string) {
+                                        const vs = try interpolateString(p, p.next());
+                                        if (is_strict) {
+                                            strict_ver = try p.alloc.dupe(u8, vs);
+                                            fallback_ver = strict_ver;
+                                        } else if (is_req or is_pref) {
+                                            if (fallback_ver == null) fallback_ver = try p.alloc.dupe(u8, vs);
+                                        } else if (is_rej) {
+                                            try rejected_vers.append(p.alloc, try p.alloc.dupe(u8, vs));
+                                        }
+                                    } else {
+                                        _ = p.next();
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        p.skipUnknownStatement();
+                    }
+                }
+                continue;
             }
             if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "exclude")) {
                 _ = p.next();
@@ -1847,8 +3070,13 @@ fn parseDependencyEntry(p: *Parser, target: *model.ProjectPatch, scope: model.De
     }
 
     if (dep_decl) |*decl| {
-        if (exclusions.items.len > 0 and decl.target == .external) {
-            decl.target.external.exclusions = try exclusions.toOwnedSlice(p.alloc);
+        if (decl.target == .external) {
+            if (exclusions.items.len > 0) decl.target.external.exclusions = try exclusions.toOwnedSlice(p.alloc);
+            if (strict_ver) |sv| decl.target.external.strict_version = sv;
+            if (decl.target.external.version.len == 0) {
+                if (fallback_ver) |fv| decl.target.external.version = fv;
+            }
+            if (rejected_vers.items.len > 0) decl.target.external.rejected_versions = try rejected_vers.toOwnedSlice(p.alloc);
         }
         try target.dependencies.append(p.alloc, decl.*);
     }
@@ -1966,7 +3194,10 @@ fn parseJavaBlock(p: *Parser, java: *model.JavaConfig) !void {
                                     if (parseJavaVersionValue(p)) |jv| {
                                         java.source_compat = try p.alloc.dupe(u8, jv);
                                         java.target_compat = java.source_compat;
-                                        if (std.fmt.parseInt(u16, jv, 10)) |rel| java.release = rel else |_| {}
+                                        if (std.fmt.parseInt(u16, jv, 10)) |rel| {
+                                            java.release = rel;
+                                            java.toolchain_version = rel;
+                                        } else |_| {}
                                     }
                                     _ = p.matchKind(.rparen);
                                 }
@@ -1974,7 +3205,10 @@ fn parseJavaBlock(p: *Parser, java: *model.JavaConfig) !void {
                         } else if (parseJavaVersionValue(p)) |jv| {
                             java.source_compat = try p.alloc.dupe(u8, jv);
                             java.target_compat = java.source_compat;
-                            if (std.fmt.parseInt(u16, jv, 10)) |rel| java.release = rel else |_| {}
+                            if (std.fmt.parseInt(u16, jv, 10)) |rel| {
+                                java.release = rel;
+                                java.toolchain_version = rel;
+                            } else |_| {}
                         }
                     } else {
                         p.skipUnknownStatement();
@@ -1992,7 +3226,378 @@ fn parseJavaBlock(p: *Parser, java: *model.JavaConfig) !void {
     }
 }
 
-fn parseKotlinBlock(p: *Parser, kotlin: *model.KotlinConfig) !void {
+fn parseKotlinVersionValue(p: *Parser) ?[]const u8 {
+    var last: ?[]const u8 = null;
+    while (p.peek().kind == .ident or p.peek().kind == .string or p.peek().kind == .dot or p.peek().kind == .number) {
+        const t = p.next();
+        if (t.kind == .string) return t.text;
+        if (t.kind == .ident or t.kind == .number) last = t.text;
+    }
+    const raw = last orelse return null;
+    if (std.mem.startsWith(u8, raw, "KOTLIN_")) {
+        // KOTLIN_2_0 -> 2.0
+        const tail = raw["KOTLIN_".len..];
+        const out = p.alloc.dupe(u8, tail) catch return tail;
+        std.mem.replaceScalar(u8, out, '_', '.');
+        return out;
+    }
+    return raw;
+}
+
+fn parseKotlinCompilerOptionEntry(p: *Parser, kotlin: *model.KotlinConfig, fca: *std.ArrayList([]const u8), opts: *std.ArrayList([]const u8)) !void {
+    const tok = p.peek();
+    if (tok.kind == .ident and std.mem.eql(u8, tok.text, "jvmTarget")) {
+        _ = p.next();
+        if (p.matchKind(.dot)) {
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
+                _ = p.next();
+                if (p.matchKind(.lparen)) {
+                    if (parseJavaVersionValue(p)) |jv| kotlin.jvm_target = try p.alloc.dupe(u8, jv);
+                    _ = p.matchKind(.rparen);
+                }
+            }
+        } else if (parseJavaVersionValue(p)) |jv| {
+            kotlin.jvm_target = try p.alloc.dupe(u8, jv);
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "jvmDefault")) {
+        _ = p.next();
+        if (p.matchKind(.dot)) {
+            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
+                _ = p.next();
+                if (p.matchKind(.lparen)) {
+                    if (parseJvmDefaultModeValue(p)) |dm| kotlin.jvm_default = try p.alloc.dupe(u8, dm);
+                    _ = p.matchKind(.rparen);
+                }
+            }
+        } else {
+            _ = p.matchKind(.eq);
+            if (parseJvmDefaultModeValue(p)) |dm| kotlin.jvm_default = try p.alloc.dupe(u8, dm);
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "freeCompilerArgs")) {
+        _ = p.next();
+        for (takeStatement(p)) |tk| {
+            if (tk.kind == .string) try fca.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "languageVersion")) {
+        _ = p.next();
+        if (p.matchKind(.dot)) {
+            _ = p.next();
+            if (p.matchKind(.lparen)) {
+                if (parseKotlinVersionValue(p)) |kv| kotlin.language_version = try p.alloc.dupe(u8, kv);
+                _ = p.matchKind(.rparen);
+            }
+        } else {
+            _ = p.matchKind(.eq);
+            if (parseKotlinVersionValue(p)) |kv| kotlin.language_version = try p.alloc.dupe(u8, kv);
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "apiVersion")) {
+        _ = p.next();
+        if (p.matchKind(.dot)) {
+            _ = p.next();
+            if (p.matchKind(.lparen)) {
+                if (parseKotlinVersionValue(p)) |kv| kotlin.api_version = try p.alloc.dupe(u8, kv);
+                _ = p.matchKind(.rparen);
+            }
+        } else {
+            _ = p.matchKind(.eq);
+            if (parseKotlinVersionValue(p)) |kv| kotlin.api_version = try p.alloc.dupe(u8, kv);
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "allWarningsAsErrors")) {
+        _ = p.next();
+        for (takeStatement(p)) |tk| {
+            if (boolValue(p, tk.text)) |b| kotlin.all_warnings_as_errors = b;
+        }
+    } else if (tok.kind == .ident and std.mem.eql(u8, tok.text, "optIn")) {
+        _ = p.next();
+        for (takeStatement(p)) |tk| {
+            if (tk.kind == .string) try opts.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+        }
+    } else {
+        p.skipUnknownStatement();
+    }
+}
+
+fn parseKotlinCompilerOptionsBody(p: *Parser, kotlin: *model.KotlinConfig) !void {
+    if (!p.matchKind(.lbrace)) return;
+    var fca: std.ArrayList([]const u8) = .empty;
+    try fca.appendSlice(p.alloc, kotlin.free_compiler_args);
+    var opts: std.ArrayList([]const u8) = .empty;
+    try opts.appendSlice(p.alloc, kotlin.opt_in);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        try parseKotlinCompilerOptionEntry(p, kotlin, &fca, &opts);
+    }
+    kotlin.free_compiler_args = fca.items;
+    kotlin.opt_in = opts.items;
+}
+
+fn parseComposeCompilerBlock(p: *Parser, kotlin: *model.KotlinConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var files: std.ArrayList([]const u8) = .empty;
+    try files.appendSlice(p.alloc, kotlin.compose_stability_config_files);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "stabilityConfigurationFile") or std.mem.eql(u8, k, "stabilityConfigurationFiles")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try files.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "metricsDestination")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) kotlin.compose_metrics_dir = try p.alloc.dupe(u8, try interpolateString(p, tk));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "reportsDestination")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) kotlin.compose_reports_dir = try p.alloc.dupe(u8, try interpolateString(p, tk));
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    kotlin.compose_stability_config_files = files.items;
+}
+
+fn parseSecretsBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var ignores: std.ArrayList([]const u8) = .empty;
+    try ignores.appendSlice(p.alloc, android.secrets_ignore_list);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "propertiesFileName")) {
+                if (try readDottedOrScalarValue(p)) |v| android.secrets_props_file = v;
+                continue;
+            }
+            if (std.mem.eql(u8, k, "defaultPropertiesFileName")) {
+                if (try readDottedOrScalarValue(p)) |v| android.secrets_default_file = v;
+                continue;
+            }
+            if (std.mem.eql(u8, k, "ignoreList")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try ignores.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    android.secrets_ignore_list = ignores.items;
+}
+
+fn parseProtobufBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var depth: usize = 1;
+    var in_protoc = false;
+    while (depth > 0 and p.peek().kind != .eof) {
+        const tk = p.next();
+        switch (tk.kind) {
+            .lbrace => depth += 1,
+            .rbrace => {
+                depth -= 1;
+                if (depth == 1) in_protoc = false;
+            },
+            .ident => {
+                if (std.mem.eql(u8, tk.text, "protoc")) in_protoc = true
+                else if (in_protoc and std.mem.eql(u8, tk.text, "artifact")) {
+                    if (try readDottedOrScalarValue(p)) |v| android.protobuf_protoc_artifact = v;
+                } else if (std.mem.eql(u8, tk.text, "kotlin")) {
+                    android.protobuf_kotlin = true;
+                } else if (std.mem.eql(u8, tk.text, "lite")) {
+                    android.protobuf_lite = true;
+                }
+            },
+            .string => {
+                if (std.mem.eql(u8, tk.text, "lite")) android.protobuf_lite = true;
+            },
+            else => {},
+        }
+    }
+}
+
+fn parseReactBlock(p: *Parser, react: *model.ReactConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var extra_pk: std.ArrayList([]const u8) = .empty;
+    try extra_pk.appendSlice(p.alloc, react.extra_packager_args);
+    var hf: std.ArrayList([]const u8) = .empty;
+    try hf.appendSlice(p.alloc, react.hermes_flags);
+    var dv: std.ArrayList([]const u8) = .empty;
+    try dv.appendSlice(p.alloc, react.debuggable_variants);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "root")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) react.root = try p.alloc.dupe(u8, try interpolateString(p, tk));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "entryFile")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) react.entry_file = try p.alloc.dupe(u8, try interpolateString(p, tk));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "bundleAssetName")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) react.bundle_asset_name = try p.alloc.dupe(u8, tk.text);
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "bundleCommand")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) react.bundle_command = try p.alloc.dupe(u8, tk.text);
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "hermesEnabled")) {
+                for (takeStatement(p)) |tk| {
+                    if (boolValue(p, tk.text)) |b| react.hermes_enabled = b;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "autolinkLibrariesWithApp")) {
+                react.autolink_libraries_with_app = true;
+                _ = takeStatement(p);
+                continue;
+            }
+            if (std.mem.eql(u8, k, "extraPackagerArgs")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try extra_pk.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "hermesFlags")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try hf.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "debuggableVariants")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try dv.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    react.extra_packager_args = extra_pk.items;
+    react.hermes_flags = hf.items;
+    react.debuggable_variants = dv.items;
+}
+
+fn parseNativeBuildFlagsBlock(p: *Parser, flags: *model.NativeBuildFlags, android: ?*model.AndroidConfig, is_cmake: bool) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(p.alloc, flags.arguments);
+    var cflags: std.ArrayList([]const u8) = .empty;
+    try cflags.appendSlice(p.alloc, flags.c_flags);
+    var cppflags: std.ArrayList([]const u8) = .empty;
+    try cppflags.appendSlice(p.alloc, flags.cpp_flags);
+    var targets: std.ArrayList([]const u8) = .empty;
+    try targets.appendSlice(p.alloc, flags.targets);
+    var abis: std.ArrayList([]const u8) = .empty;
+    try abis.appendSlice(p.alloc, flags.abi_filters);
+    while (true) {
+        p.skipSeps();
+        const ct = p.peek();
+        if (ct.kind == .eof or ct.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (ct.kind == .ident) {
+            const k = p.next().text;
+            if (android != null and std.mem.eql(u8, k, "path")) {
+                _ = p.matchKind(.eq);
+                var found: ?[]const u8 = null;
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) found = try p.alloc.dupe(u8, tk.text);
+                }
+                if (found) |fp| {
+                    if (is_cmake) android.?.cmake_path = fp else android.?.ndk_build_path = fp;
+                }
+                continue;
+            }
+            if (android != null and is_cmake and std.mem.eql(u8, k, "version")) {
+                if (try readDottedOrScalarValue(p)) |v| android.?.cmake_version = v;
+                continue;
+            }
+            if (android != null and std.mem.eql(u8, k, "buildStagingDirectory")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) {
+                        const dp = try p.alloc.dupe(u8, tk.text);
+                        if (is_cmake) android.?.cmake_build_staging_dir = dp else android.?.ndk_build_staging_dir = dp;
+                    }
+                }
+                continue;
+            }
+            const dst: ?*std.ArrayList([]const u8) =
+                if (std.mem.eql(u8, k, "arguments")) &args
+                else if (std.mem.eql(u8, k, "cFlags")) &cflags
+                else if (std.mem.eql(u8, k, "cppFlags")) &cppflags
+                else if (std.mem.eql(u8, k, "targets")) &targets
+                else if (std.mem.eql(u8, k, "abiFilters")) &abis
+                else null;
+            if (dst) |list| {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    flags.arguments = args.items;
+    flags.c_flags = cflags.items;
+    flags.cpp_flags = cppflags.items;
+    flags.targets = targets.items;
+    flags.abi_filters = abis.items;
+}
+
+fn parseKotlinBlock(p: *Parser, kotlin: *model.KotlinConfig, target: *model.ProjectPatch) !void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
         return;
@@ -2017,53 +3622,79 @@ fn parseKotlinBlock(p: *Parser, kotlin: *model.KotlinConfig) !void {
             }
             continue;
         }
-        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "compilerOptions")) {
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "explicitApi")) {
+            _ = p.next();
+            if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
+            kotlin.explicit_api_mode = "strict";
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "explicitApiWarning")) {
+            _ = p.next();
+            if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
+            kotlin.explicit_api_mode = "warning";
+            continue;
+        }
+        if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "jvm") or std.mem.eql(u8, tok.text, "androidTarget") or std.mem.eql(u8, tok.text, "androidLibrary"))) {
+            _ = p.next();
+            kotlin.is_multiplatform = true;
+            if (p.matchKind(.lparen)) {
+                while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                _ = p.matchKind(.rparen);
+            }
+            if (p.peek().kind == .lbrace) p.skipBalanced(.lbrace, .rbrace);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "sourceSets")) {
             _ = p.next();
             if (p.matchKind(.lbrace)) {
                 while (true) {
                     p.skipSeps();
-                    if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                    const ss = p.peek();
+                    if (ss.kind == .eof or ss.kind == .rbrace) {
                         _ = p.matchKind(.rbrace);
                         break;
                     }
-                    if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "jvmTarget")) {
+                    if (ss.kind != .ident) {
                         _ = p.next();
-                        if (p.matchKind(.dot)) {
-                            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
-                                _ = p.next();
-                                if (p.matchKind(.lparen)) {
-                                    if (parseJavaVersionValue(p)) |jv| {
-                                        kotlin.jvm_target = try p.alloc.dupe(u8, jv);
-                                    }
-                                    _ = p.matchKind(.rparen);
+                        continue;
+                    }
+                    const ss_name = p.next().text;
+                    const is_test_ss = std.mem.endsWith(u8, ss_name, "Test");
+                    // Consume optional `by getting {` / `getting {` / `named("...") {`
+                    while (p.peek().kind != .lbrace and p.peek().kind != .newline and p.peek().kind != .rbrace and p.peek().kind != .eof) _ = p.next();
+                    if (!p.matchKind(.lbrace)) continue;
+                    while (true) {
+                        p.skipSeps();
+                        const inner = p.peek();
+                        if (inner.kind == .eof or inner.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (inner.kind == .ident and std.mem.eql(u8, inner.text, "dependencies")) {
+                            _ = p.next();
+                            const before = target.dependencies.items.len;
+                            try parseDependenciesBlock(p, target);
+                            if (is_test_ss) {
+                                for (target.dependencies.items[before..]) |*d| {
+                                    d.scope = switch (d.scope) {
+                                        .implementation, .api => .test_implementation,
+                                        .compile_only => .test_compile_only,
+                                        .runtime_only => .test_runtime_only,
+                                        else => d.scope,
+                                    };
                                 }
                             }
-                        } else if (parseJavaVersionValue(p)) |jv| {
-                            kotlin.jvm_target = try p.alloc.dupe(u8, jv);
+                            continue;
                         }
-                    } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "jvmDefault")) {
-                        _ = p.next();
-                        if (p.matchKind(.dot)) {
-                            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "set")) {
-                                _ = p.next();
-                                if (p.matchKind(.lparen)) {
-                                    if (parseJvmDefaultModeValue(p)) |dm| {
-                                        kotlin.jvm_default = try p.alloc.dupe(u8, dm);
-                                    }
-                                    _ = p.matchKind(.rparen);
-                                }
-                            }
-                        } else {
-                            _ = p.matchKind(.eq);
-                            if (parseJvmDefaultModeValue(p)) |dm| {
-                                kotlin.jvm_default = try p.alloc.dupe(u8, dm);
-                            }
-                        }
-                    } else {
                         p.skipUnknownStatement();
                     }
                 }
             }
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "compilerOptions")) {
+            _ = p.next();
+            try parseKotlinCompilerOptionsBody(p, kotlin);
             continue;
         }
         p.skipUnknownStatement();
@@ -2223,6 +3854,33 @@ fn parseTestBlock(p: *Parser, target: *model.ProjectPatch) !void {
             _ = p.next();
             if (p.matchKind(.lparen)) _ = p.matchKind(.rparen);
             target.use_junit_platform = true;
+            if (p.matchKind(.lbrace)) {
+                var inc: std.ArrayList([]const u8) = .empty;
+                try inc.appendSlice(p.alloc, target.java.test_include_tags);
+                var exc: std.ArrayList([]const u8) = .empty;
+                try exc.appendSlice(p.alloc, target.java.test_exclude_tags);
+                while (true) {
+                    p.skipSeps();
+                    const jt = p.peek();
+                    if (jt.kind == .eof or jt.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (jt.kind == .ident and std.mem.eql(u8, jt.text, "includeTags")) {
+                        _ = p.next();
+                        for (takeStatement(p)) |st| if (st.kind == .string) try inc.append(p.alloc, try p.alloc.dupe(u8, st.text));
+                        continue;
+                    }
+                    if (jt.kind == .ident and std.mem.eql(u8, jt.text, "excludeTags")) {
+                        _ = p.next();
+                        for (takeStatement(p)) |st| if (st.kind == .string) try exc.append(p.alloc, try p.alloc.dupe(u8, st.text));
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+                target.java.test_include_tags = inc.items;
+                target.java.test_exclude_tags = exc.items;
+            }
             continue;
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "jvmArgs")) {
@@ -2276,11 +3934,13 @@ fn parseTasksDirective(p: *Parser, target: *model.ProjectPatch) !void {
         _ = p.next();
         var is_test_task = false;
         var is_kotlin_compile = false;
+        var is_java_compile = false;
         if (p.matchKind(.lt)) {
             while (p.peek().kind != .gt and p.peek().kind != .eof) {
                 const t = p.next();
                 if (std.mem.eql(u8, t.text, "Test")) is_test_task = true;
                 if (std.mem.indexOf(u8, t.text, "KotlinCompile") != null) is_kotlin_compile = true;
+                if (std.mem.eql(u8, t.text, "JavaCompile")) is_java_compile = true;
             }
             _ = p.matchKind(.gt);
         }
@@ -2289,11 +3949,59 @@ fn parseTasksDirective(p: *Parser, target: *model.ProjectPatch) !void {
                 const t = p.next();
                 if (std.mem.eql(u8, t.text, "test") or std.mem.eql(u8, t.text, "Test")) is_test_task = true;
                 if (std.mem.indexOf(u8, t.text, "KotlinCompile") != null) is_kotlin_compile = true;
+                if (std.mem.eql(u8, t.text, "JavaCompile")) is_java_compile = true;
             }
             _ = p.matchKind(.rparen);
         }
+        if (p.matchKind(.dot)) {
+            if (p.peek().kind == .ident and (std.mem.eql(u8, p.peek().text, "configureEach") or std.mem.eql(u8, p.peek().text, "all"))) {
+                _ = p.next();
+            } else {
+                p.skipUnknownStatement();
+                return;
+            }
+        }
         if (is_test_task) {
             try parseTestBlock(p, target);
+            return;
+        }
+        if (is_java_compile and p.matchKind(.lbrace)) {
+            var jc_args: std.ArrayList([]const u8) = .empty;
+            try jc_args.appendSlice(p.alloc, target.java.compiler_args);
+            while (true) {
+                p.skipSeps();
+                if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                    _ = p.matchKind(.rbrace);
+                    break;
+                }
+                if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "options")) {
+                    _ = p.next();
+                    if (p.matchKind(.dot) and p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "compilerArgs")) {
+                        _ = p.next();
+                        for (takeStatement(p)) |tk| {
+                            if (tk.kind == .string) try jc_args.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                        }
+                        continue;
+                    }
+                    if (p.matchKind(.lbrace)) {
+                        while (p.peek().kind != .rbrace and p.peek().kind != .eof) {
+                            p.skipSeps();
+                            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "compilerArgs")) {
+                                _ = p.next();
+                                for (takeStatement(p)) |tk| {
+                                    if (tk.kind == .string) try jc_args.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                                }
+                            } else {
+                                p.skipUnknownStatement();
+                            }
+                        }
+                        _ = p.matchKind(.rbrace);
+                        continue;
+                    }
+                }
+                p.skipUnknownStatement();
+            }
+            target.java.compiler_args = jc_args.items;
             return;
         }
         if (is_kotlin_compile and p.matchKind(.lbrace)) {
@@ -2303,35 +4011,18 @@ fn parseTasksDirective(p: *Parser, target: *model.ProjectPatch) !void {
                     _ = p.matchKind(.rbrace);
                     break;
                 }
-                if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "compilerOptions")) {
+                if (p.peek().kind == .ident and (std.mem.eql(u8, p.peek().text, "compilerOptions") or std.mem.eql(u8, p.peek().text, "kotlinOptions"))) {
                     _ = p.next();
-                    if (p.matchKind(.lbrace)) {
-                        while (p.peek().kind != .rbrace and p.peek().kind != .eof) {
-                            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "jvmTarget")) {
-                                _ = p.next();
-                                if (p.matchKind(.dot)) {
-                                    _ = p.next();
-                                    if (p.matchKind(.lparen)) {
-                                        if (parseJavaVersionValue(p)) |jv| target.kotlin.jvm_target = try p.alloc.dupe(u8, jv);
-                                        _ = p.matchKind(.rparen);
-                                    }
-                                } else if (parseJavaVersionValue(p)) |jv| {
-                                    target.kotlin.jvm_target = try p.alloc.dupe(u8, jv);
-                                }
-                            } else _ = p.next();
-                        }
-                        _ = p.matchKind(.rbrace);
-                    }
-                } else if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "kotlinOptions")) {
-                    _ = p.next();
-                    if (p.matchKind(.lbrace)) {
-                        while (p.peek().kind != .rbrace and p.peek().kind != .eof) {
-                            if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "jvmTarget")) {
-                                _ = p.next();
-                                if (parseJavaVersionValue(p)) |jv| target.kotlin.jvm_target = try p.alloc.dupe(u8, jv);
-                            } else _ = p.next();
-                        }
-                        _ = p.matchKind(.rbrace);
+                    if (p.matchKind(.dot)) {
+                        var fca: std.ArrayList([]const u8) = .empty;
+                        try fca.appendSlice(p.alloc, target.kotlin.free_compiler_args);
+                        var opts: std.ArrayList([]const u8) = .empty;
+                        try opts.appendSlice(p.alloc, target.kotlin.opt_in);
+                        try parseKotlinCompilerOptionEntry(p, &target.kotlin, &fca, &opts);
+                        target.kotlin.free_compiler_args = fca.items;
+                        target.kotlin.opt_in = opts.items;
+                    } else {
+                        try parseKotlinCompilerOptionsBody(p, &target.kotlin);
                     }
                 } else {
                     p.skipUnknownStatement();
@@ -2349,6 +4040,195 @@ fn parseTasksDirective(p: *Parser, target: *model.ProjectPatch) !void {
         return;
     }
 
+    if (std.mem.eql(u8, name.text, "register")) {
+        _ = p.next();
+        var task_name: ?[]const u8 = null;
+        var task_type: ?@FieldType(model.CustomTaskSpec, "kind") = null;
+        const map_task_kind = struct {
+            fn f(name_s: []const u8) ?@FieldType(model.CustomTaskSpec, "kind") {
+                if (std.mem.eql(u8, name_s, "Exec")) return .exec;
+                if (std.mem.eql(u8, name_s, "Copy")) return .copy;
+                if (std.mem.eql(u8, name_s, "Sync")) return .sync;
+                if (std.mem.eql(u8, name_s, "Delete")) return .delete;
+                if (std.mem.eql(u8, name_s, "Zip")) return .zip;
+                if (std.mem.eql(u8, name_s, "Tar")) return .tar;
+                if (std.mem.eql(u8, name_s, "Jar")) return .jar;
+                if (std.mem.eql(u8, name_s, "ProcessResources")) return .process_resources;
+                if (std.mem.eql(u8, name_s, "JavaExec")) return .java_exec;
+                if (std.mem.eql(u8, name_s, "WriteProperties")) return .write_properties;
+                return null;
+            }
+        }.f;
+        if (p.matchKind(.lt)) {
+            while (p.peek().kind != .gt and p.peek().kind != .eof) {
+                const t = p.next();
+                if (map_task_kind(t.text)) |tk| task_type = tk;
+            }
+            _ = p.matchKind(.gt);
+        }
+        if (p.matchKind(.lparen)) {
+            while (p.peek().kind != .rparen and p.peek().kind != .eof) {
+                const t = p.next();
+                if (t.kind == .string and task_name == null) {
+                    task_name = try interpolateString(p, t);
+                } else if (t.kind == .ident) {
+                    if (map_task_kind(t.text)) |tk| task_type = tk;
+                }
+            }
+            _ = p.matchKind(.rparen);
+        }
+        p.skipNewlines();
+        if (task_name != null and task_type != null and p.matchKind(.lbrace)) {
+            var spec: model.CustomTaskSpec = .{
+                .name = try p.alloc.dupe(u8, task_name.?),
+                .kind = task_type.?,
+            };
+            var argv: std.ArrayList([]const u8) = .empty;
+            var depends_on: std.ArrayList([]const u8) = .empty;
+            var del_targets: std.ArrayList([]const u8) = .empty;
+            var props_list: std.ArrayList(model.KeyValPair) = .empty;
+            var imperative = false;
+            while (true) {
+                p.skipSeps();
+                const bt = p.peek();
+                if (bt.kind == .eof or bt.kind == .rbrace) {
+                    _ = p.matchKind(.rbrace);
+                    break;
+                }
+                if (bt.kind == .ident and (std.mem.eql(u8, bt.text, "commandLine") or std.mem.eql(u8, bt.text, "args") or std.mem.eql(u8, bt.text, "executable"))) {
+                    const key = p.next().text;
+                    const is_exec = std.mem.eql(u8, key, "executable");
+                    const is_cmd = std.mem.eql(u8, key, "commandLine");
+                    if (is_cmd) argv.clearRetainingCapacity();
+                    const stmt = takeStatement(p);
+                    if (is_exec) {
+                        for (stmt) |st| {
+                            if (st.kind == .string) {
+                                const val = try interpolateString(p, st);
+                                try argv.insert(p.alloc, 0, try p.alloc.dupe(u8, val));
+                                break;
+                            }
+                        }
+                    } else {
+                        for (stmt) |st| {
+                            if (st.kind == .string) {
+                                const val = try interpolateString(p, st);
+                                try argv.append(p.alloc, try p.alloc.dupe(u8, val));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "dependsOn")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            const val = try interpolateString(p, st);
+                            try depends_on.append(p.alloc, try p.alloc.dupe(u8, val));
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "workingDir")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.working_dir = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "from")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.copy_from = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and (std.mem.eql(u8, bt.text, "into") or std.mem.eql(u8, bt.text, "destinationDirectory") or std.mem.eql(u8, bt.text, "destinationDir"))) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.copy_into = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "delete")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            try del_targets.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, st)));
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and (std.mem.eql(u8, bt.text, "archiveFileName") or std.mem.eql(u8, bt.text, "archiveFile") or std.mem.eql(u8, bt.text, "outputFile") or std.mem.eql(u8, bt.text, "destinationFile"))) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.archive_path = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "mainClass")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.main_class = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "classpath")) {
+                    _ = p.next();
+                    for (takeStatement(p)) |st| {
+                        if (st.kind == .string) {
+                            spec.classpath_project = try p.alloc.dupe(u8, try interpolateString(p, st));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (bt.kind == .ident and std.mem.eql(u8, bt.text, "property")) {
+                    _ = p.next();
+                    var pk: ?[]const u8 = null;
+                    var pv: ?[]const u8 = null;
+                    for (takeStatement(p)) |st| {
+                        if (st.kind != .string) continue;
+                        if (pk == null) pk = try p.alloc.dupe(u8, try interpolateString(p, st)) else pv = try p.alloc.dupe(u8, try interpolateString(p, st));
+                    }
+                    if (pk != null and pv != null) try props_list.append(p.alloc, .{ .key = pk.?, .val = pv.? });
+                    continue;
+                }
+                imperative = true;
+                _ = p.next();
+                p.skipUnknownStatement();
+            }
+            if (imperative) {
+                try p.recordCompatIssue(name, "COMPAT_TASK", "imperative Gradle tasks.register block", "custom task registration/customization requires Tier 2/3 Gradle execution");
+            } else {
+                spec.argv = try argv.toOwnedSlice(p.alloc);
+                spec.depends_on = try depends_on.toOwnedSlice(p.alloc);
+                spec.delete_targets = try del_targets.toOwnedSlice(p.alloc);
+                spec.properties = try props_list.toOwnedSlice(p.alloc);
+                try target.custom_tasks.append(p.alloc, spec);
+            }
+            return;
+        }
+        p.skipBalanced(.lbrace, .rbrace);
+        try p.recordCompatIssue(name, "COMPAT_TASK", "custom Gradle tasks.* configuration block", "custom task registration/customization requires Tier 2/3 Gradle execution");
+        return;
+    }
+
     try p.recordCompatIssue(name, "COMPAT_TASK", "custom Gradle tasks.* configuration block", "custom task registration/customization requires Tier 2/3 Gradle execution");
     _ = p.next();
     p.skipUnknownStatement();
@@ -2358,7 +4238,11 @@ fn readDottedOrScalarValue(p: *Parser) !?[]const u8 {
     _ = p.matchKind(.eq);
     p.skipNewlines();
     const first = p.peek();
-    if (first.kind == .string or first.kind == .number) {
+    if (first.kind == .string) {
+        _ = p.next();
+        return try interpolateString(p, first);
+    }
+    if (first.kind == .number) {
         _ = p.next();
         return try p.alloc.dupe(u8, first.text);
     }
@@ -2462,6 +4346,30 @@ fn parseSigningEntry(p: *Parser, name: []const u8) !model.SigningConfig {
                 } else if (std.mem.eql(u8, tok.text, "else")) {
                     p.skipBalanced(.lbrace, .rbrace);
                 } else {
+                    if (std.mem.eql(u8, tok.text, "enableV1Signing") or std.mem.eql(u8, tok.text, "v1SigningEnabled")) {
+                        _ = p.matchKind(.eq);
+                        const expr = takeStatement(p);
+                        if (expr.len > 0) cfg.enable_v1 = boolValue(p, expr[expr.len - 1].text);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, tok.text, "enableV2Signing") or std.mem.eql(u8, tok.text, "v2SigningEnabled")) {
+                        _ = p.matchKind(.eq);
+                        const expr = takeStatement(p);
+                        if (expr.len > 0) cfg.enable_v2 = boolValue(p, expr[expr.len - 1].text);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, tok.text, "enableV3Signing") or std.mem.eql(u8, tok.text, "v3SigningEnabled")) {
+                        _ = p.matchKind(.eq);
+                        const expr = takeStatement(p);
+                        if (expr.len > 0) cfg.enable_v3 = boolValue(p, expr[expr.len - 1].text);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, tok.text, "enableV4Signing") or std.mem.eql(u8, tok.text, "v4SigningEnabled")) {
+                        _ = p.matchKind(.eq);
+                        const expr = takeStatement(p);
+                        if (expr.len > 0) cfg.enable_v4 = boolValue(p, expr[expr.len - 1].text);
+                        continue;
+                    }
                     const field: ?*?model.ValueRef = if (std.mem.eql(u8, tok.text, "storeFile"))
                         &cfg.store_file
                     else if (std.mem.eql(u8, tok.text, "storePassword"))
@@ -2616,7 +4524,11 @@ fn parseExtBlock(p: *Parser, ext_vars: *std.StringHashMap([]const u8)) !void {
         if (tok.kind == .ident) {
             const k = p.next().text;
             if (try readDottedOrScalarValue(p)) |v| {
-                try ext_vars.put(try p.alloc.dupe(u8, k), v);
+                const resolved = p.lookupVar(v) orelse v;
+                const key_dup = try p.alloc.dupe(u8, k);
+                const val_dup = try p.alloc.dupe(u8, resolved);
+                try ext_vars.put(key_dup, val_dup);
+                try p.local_vars.put(key_dup, val_dup);
                 continue;
             }
         }
@@ -2666,6 +4578,258 @@ fn readDottedChain(p: *Parser) !?[]const u8 {
     return try buf.toOwnedSlice(p.alloc);
 }
 
+fn parseCompileSdkBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var major: ?[]const u8 = null;
+    var minor: ?[]const u8 = null;
+    var preview: ?[]const u8 = null;
+    var depth: usize = 1;
+    while (depth > 0 and p.peek().kind != .eof) {
+        const tk = p.next();
+        if (tk.kind == .lbrace) {
+            depth += 1;
+        } else if (tk.kind == .rbrace) {
+            depth -= 1;
+        } else if (tk.kind == .ident and std.mem.eql(u8, tk.text, "release")) {
+            if (p.matchKind(.lparen)) {
+                if (p.peek().kind == .number or p.peek().kind == .string) {
+                    major = try p.alloc.dupe(u8, p.next().text);
+                }
+                while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                _ = p.matchKind(.rparen);
+            }
+        } else if (tk.kind == .ident and std.mem.eql(u8, tk.text, "preview")) {
+            if (p.matchKind(.lparen)) {
+                if (p.peek().kind == .string or p.peek().kind == .number) {
+                    preview = try p.alloc.dupe(u8, p.next().text);
+                }
+                while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                _ = p.matchKind(.rparen);
+            }
+        } else if (tk.kind == .ident and std.mem.eql(u8, tk.text, "minorApiLevel")) {
+            _ = p.matchKind(.eq);
+            if (p.peek().kind == .number) {
+                minor = try p.alloc.dupe(u8, p.next().text);
+            }
+        }
+    }
+    if (preview) |pv| {
+        android.compile_sdk = pv;
+    } else if (major) |mj| {
+        if (minor) |mn| {
+            android.compile_sdk = try std.fmt.allocPrint(p.alloc, "{s}.{s}", .{ mj, mn });
+        } else {
+            android.compile_sdk = mj;
+        }
+    }
+}
+
+fn parseDefaultConfigDotted(p: *Parser, android: *model.AndroidConfig) !void {
+    const dt = p.peek();
+    if (dt.kind != .ident) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var ph_list: std.ArrayList(model.KeyValPair) = .empty;
+    for (android.manifest_placeholders) |x| try ph_list.append(p.alloc, x);
+    var bc_list: std.ArrayList(model.BuildConfigEntry) = .empty;
+    for (android.build_config_fields) |x| try bc_list.append(p.alloc, x);
+    var rv_list: std.ArrayList(model.ResValueEntry) = .empty;
+    for (android.res_values) |x| try rv_list.append(p.alloc, x);
+    var cpg_list: std.ArrayList([]const u8) = .empty;
+    for (android.consumer_proguard_files) |x| try cpg_list.append(p.alloc, x);
+    var lf_list: std.ArrayList([]const u8) = .empty;
+    for (android.android_resources.locale_filters) |x| try lf_list.append(p.alloc, x);
+
+    if (std.mem.eql(u8, dt.text, "testInstrumentationRunner")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.test_runner = v;
+    } else if (std.mem.eql(u8, dt.text, "applicationId")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.application_id = v;
+    } else if (std.mem.eql(u8, dt.text, "minSdk") or std.mem.eql(u8, dt.text, "minSdkVersion")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.min_sdk = v;
+    } else if (std.mem.eql(u8, dt.text, "targetSdk") or std.mem.eql(u8, dt.text, "targetSdkVersion")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.target_sdk = v;
+    } else if (std.mem.eql(u8, dt.text, "versionCode")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.version_code = std.fmt.parseInt(u32, v, 10) catch null;
+    } else if (std.mem.eql(u8, dt.text, "versionName")) {
+        _ = p.next();
+        if (try readDottedOrScalarValue(p)) |v| android.version_name = v;
+    } else if (std.mem.eql(u8, dt.text, "manifestPlaceholders")) {
+        _ = p.next();
+        try parseManifestPlaceholderEntry(p, &ph_list);
+    } else if (std.mem.eql(u8, dt.text, "buildConfigField")) {
+        _ = p.next();
+        try parseBuildConfigField(p, dt, &bc_list);
+    } else if (std.mem.eql(u8, dt.text, "resValue")) {
+        _ = p.next();
+        try parseResValueEntry(p, &rv_list);
+    } else if (std.mem.eql(u8, dt.text, "consumerProguardFiles") or std.mem.eql(u8, dt.text, "consumerProguardFile")) {
+        _ = p.next();
+        for (takeStatement(p)) |tk| {
+            if (tk.kind == .string) try cpg_list.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+        }
+    } else if (std.mem.eql(u8, dt.text, "resourceConfigurations") or std.mem.eql(u8, dt.text, "resConfigs")) {
+        _ = p.next();
+        for (takeStatement(p)) |tk| {
+            if (tk.kind == .string) try lf_list.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+        }
+    } else if (std.mem.eql(u8, dt.text, "missingDimensionStrategy")) {
+        _ = p.next();
+        var missing: std.ArrayList(model.KeyValPair) = .empty;
+        try missing.appendSlice(p.alloc, android.missing_dimensions);
+        try parseMissingDimension(p, &missing);
+        android.missing_dimensions = missing.items;
+    } else {
+        try ignoredSetting(p, dt, "defaultConfig");
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+
+    if (ph_list.items.len > 0) android.manifest_placeholders = try ph_list.toOwnedSlice(p.alloc);
+    if (bc_list.items.len > 0) android.build_config_fields = try bc_list.toOwnedSlice(p.alloc);
+    if (rv_list.items.len > 0) android.res_values = try rv_list.toOwnedSlice(p.alloc);
+    if (cpg_list.items.len > 0) android.consumer_proguard_files = try cpg_list.toOwnedSlice(p.alloc);
+    if (lf_list.items.len > 0) android.android_resources.locale_filters = try lf_list.toOwnedSlice(p.alloc);
+}
+
+fn parseBuildFeaturesDotted(p: *Parser, android: *model.AndroidConfig) !void {
+    const tok = p.peek();
+    if (tok.kind == .ident) {
+        const k = tok.text;
+        const features = [_]struct { []const u8, *bool }{
+            .{ "compose", &android.compose_enabled },
+            .{ "buildConfig", &android.build_config_enabled },
+            .{ "prefab", &android.prefab_enabled },
+            .{ "prefabPublishing", &android.prefab_publishing_enabled },
+            .{ "aidl", &android.aidl_enabled },
+            .{ "viewBinding", &android.view_binding_enabled },
+            .{ "dataBinding", &android.data_binding_enabled },
+        };
+        const flag: ?*bool = for (features) |f| {
+            if (std.mem.eql(u8, k, f[0])) break f[1];
+        } else null;
+        if (flag) |on| {
+            _ = p.next();
+            if (try readDottedOrScalarValue(p)) |v| on.* = std.mem.eql(u8, v, "true");
+            return;
+        }
+    }
+    _ = p.next();
+    if (tok.kind == .ident) {
+        if (try readDottedOrScalarValue(p)) |v| {
+            if (std.mem.eql(u8, v, "true")) try ignoredSetting(p, tok, "buildFeatures");
+            return;
+        }
+    }
+    p.skipUnknownStatement();
+}
+
+fn parseCompileOptionsDotted(p: *Parser, android: *model.AndroidConfig) !void {
+    const tok = p.peek();
+    if (tok.kind == .eof) return;
+    _ = p.next();
+    const rest = takeStatement(p);
+    if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "coreLibraryDesugaringEnabled") or std.mem.eql(u8, tok.text, "isCoreLibraryDesugaringEnabled"))) {
+        if (rest.len > 0) {
+            if (boolValue(p, rest[rest.len - 1].text)) |b| android.core_library_desugaring_enabled = b;
+        }
+        return;
+    }
+    var harmless = tok.kind != .ident or (rest.len > 0 and std.mem.eql(u8, rest[rest.len - 1].text, "false"));
+    for ([_][]const u8{ "sourceCompatibility", "targetCompatibility", "encoding", "incremental" }) |name| {
+        if (std.mem.eql(u8, tok.text, name)) harmless = true;
+    }
+    if (!harmless) try ignoredSetting(p, tok, "compileOptions");
+}
+
+fn parseTestOptionsDotted(p: *Parser, target: *model.ProjectPatch) !void {
+    while (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "unitTests") and p.peekAt(1).kind == .dot) {
+        _ = p.next();
+        _ = p.next();
+    }
+    const tok = p.peek();
+    if (tok.kind == .eof) return;
+    _ = p.next();
+    const on = for (takeStatement(p)) |t| {
+        if (std.mem.eql(u8, t.text, "true")) break true;
+    } else false;
+    if (std.mem.endsWith(u8, tok.text, "eturnDefaultValues")) {
+        if (on) target.android.unit_tests_return_defaults = true;
+    } else if (std.mem.endsWith(u8, tok.text, "ncludeAndroidResources")) {
+        if (on) target.android.unit_tests_include_resources = true;
+    }
+}
+
+fn parsePackagingDotted(p: *Parser, android: *model.AndroidConfig, excludes: *std.ArrayList([]const u8), initial_scope: []const u8) !void {
+    var scope = initial_scope;
+    while (p.peek().kind == .ident and p.peekAt(1).kind == .dot) {
+        const seg = p.next().text;
+        _ = p.next();
+        scope = seg;
+    }
+    const tok = p.peek();
+    if (tok.kind != .ident) {
+        p.skipUnknownStatement();
+        return;
+    }
+    const key = tok.text;
+    if (std.mem.eql(u8, key, "excludes") or std.mem.eql(u8, key, "exclude")) {
+        _ = p.next();
+        for (takeStatement(p)) |t| {
+            if (t.kind == .string) try excludes.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        }
+    } else if (std.mem.eql(u8, key, "pickFirsts") or std.mem.eql(u8, key, "pickFirst")) {
+        _ = p.next();
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.appendSlice(p.alloc, android.packaging.pick_firsts);
+        for (takeStatement(p)) |t| {
+            if (t.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        }
+        android.packaging.pick_firsts = list.items;
+    } else if (std.mem.eql(u8, key, "merges") or std.mem.eql(u8, key, "merge")) {
+        _ = p.next();
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.appendSlice(p.alloc, android.packaging.merges);
+        for (takeStatement(p)) |t| {
+            if (t.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        }
+        android.packaging.merges = list.items;
+    } else if (std.mem.eql(u8, key, "doNotStrip") or std.mem.eql(u8, key, "keepDebugSymbols")) {
+        _ = p.next();
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.appendSlice(p.alloc, android.packaging.do_not_strip);
+        for (takeStatement(p)) |t| {
+            if (t.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        }
+        android.packaging.do_not_strip = list.items;
+    } else if (std.mem.eql(u8, key, "useLegacyPackaging")) {
+        _ = p.next();
+        var on: ?bool = null;
+        for (takeStatement(p)) |t| {
+            if (boolValue(p, t.text)) |b| on = b;
+        }
+        if (on) |b| {
+            if (std.mem.eql(u8, scope, "dex")) {
+                android.packaging.dex_use_legacy_packaging = b;
+            } else {
+                android.packaging.jni_use_legacy_packaging = b;
+            }
+        }
+    } else {
+        try ignoredSetting(p, tok, scope);
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+}
+
 fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.KotlinConfig, target: *model.ProjectPatch) !void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
@@ -2688,7 +4852,11 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
             if (std.mem.eql(u8, key, "compileSdk") or std.mem.eql(u8, key, "compileSdkVersion")) {
                 _ = p.next();
-                if (try readDottedOrScalarValue(p)) |v| android.compile_sdk = v;
+                if (p.peek().kind == .lbrace) {
+                    try parseCompileSdkBlock(p, android);
+                } else if (try readDottedOrScalarValue(p)) |v| {
+                    android.compile_sdk = v;
+                }
                 continue;
             }
             if (std.mem.eql(u8, key, "buildToolsVersion")) {
@@ -2703,7 +4871,11 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
             if (std.mem.eql(u8, key, "defaultConfig")) {
                 _ = p.next();
-                try parseDefaultConfigBlock(p, android);
+                if (p.matchKind(.dot)) {
+                    try parseDefaultConfigDotted(p, android);
+                } else {
+                    try parseDefaultConfigBlock(p, android);
+                }
                 continue;
             }
             if (std.mem.eql(u8, key, "externalNativeBuild")) {
@@ -2713,7 +4885,11 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
             if (std.mem.eql(u8, key, "buildFeatures")) {
                 _ = p.next();
-                try parseBuildFeaturesBlock(p, android);
+                if (p.matchKind(.dot)) {
+                    try parseBuildFeaturesDotted(p, android);
+                } else {
+                    try parseBuildFeaturesBlock(p, android);
+                }
                 continue;
             }
             // The older `viewBinding { enabled true }`.
@@ -2727,7 +4903,11 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
             if (std.mem.eql(u8, key, "testOptions")) {
                 _ = p.next();
-                if (p.matchKind(.lbrace)) try parseTestOptions(p, target, 0);
+                if (p.matchKind(.dot)) {
+                    try parseTestOptionsDotted(p, target);
+                } else if (p.matchKind(.lbrace)) {
+                    try parseTestOptions(p, target, 0);
+                }
                 continue;
             }
             if (std.mem.eql(u8, key, "lint") or std.mem.eql(u8, key, "lintOptions")) {
@@ -2742,12 +4922,133 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
             }
             if (std.mem.eql(u8, key, "kotlin")) {
                 _ = p.next();
-                try parseKotlinBlock(p, kotlin);
+                try parseKotlinBlock(p, kotlin, target);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "prefab")) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    var mods: std.ArrayList(model.PrefabModuleSpec) = .empty;
+                    try mods.appendSlice(p.alloc, android.prefab_modules);
+                    while (true) {
+                        p.skipSeps();
+                        const mt = p.peek();
+                        if (mt.kind == .eof or mt.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (mt.kind != .ident and mt.kind != .string) {
+                            _ = p.next();
+                            continue;
+                        }
+                        var mname = p.next().text;
+                        if ((std.mem.eql(u8, mname, "create") or std.mem.eql(u8, mname, "register") or std.mem.eql(u8, mname, "named")) and p.matchKind(.lparen)) {
+                            if (p.peek().kind == .string) mname = p.next().text;
+                            while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                            _ = p.matchKind(.rparen);
+                        }
+                        var spec: model.PrefabModuleSpec = .{ .name = try p.alloc.dupe(u8, mname) };
+                        if (p.matchKind(.lbrace)) {
+                            while (true) {
+                                p.skipSeps();
+                                const ft = p.peek();
+                                if (ft.kind == .eof or ft.kind == .rbrace) {
+                                    _ = p.matchKind(.rbrace);
+                                    break;
+                                }
+                                if (ft.kind == .ident and std.mem.eql(u8, ft.text, "headers")) {
+                                    _ = p.next();
+                                    if (try readDottedOrScalarValue(p)) |v| spec.headers = v;
+                                    continue;
+                                }
+                                if (ft.kind == .ident and std.mem.eql(u8, ft.text, "libraryName")) {
+                                    _ = p.next();
+                                    if (try readDottedOrScalarValue(p)) |v| spec.library_name = v;
+                                    continue;
+                                }
+                                p.skipUnknownStatement();
+                            }
+                        }
+                        try mods.append(p.alloc, spec);
+                    }
+                    android.prefab_modules = mods.items;
+                }
                 continue;
             }
             if (std.mem.eql(u8, key, "compileOptions")) {
                 _ = p.next();
-                try parseCompileOptionsBlock(p);
+                if (p.matchKind(.dot)) {
+                    try parseCompileOptionsDotted(p, android);
+                } else {
+                    try parseCompileOptionsBlock(p, android);
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, key, "sourceSets")) {
+                _ = p.next();
+                try parseSourceSetsBlock(p, android);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "androidResources") or std.mem.eql(u8, key, "aaptOptions")) {
+                _ = p.next();
+                try parseAndroidResourcesBlock(p, android);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "bundle")) {
+                _ = p.next();
+                try parseBundleBlock(p, android);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "publishing")) {
+                _ = p.next();
+                try parseAndroidPublishingBlock(p, &android.publishing);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "dynamicFeatures")) {
+                _ = p.next();
+                var df: std.ArrayList([]const u8) = .empty;
+                try df.appendSlice(p.alloc, android.dynamic_features);
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try df.append(p.alloc, try model.normalizeProjectPath(p.alloc, tk.text));
+                }
+                android.dynamic_features = df.items;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "assetPacks")) {
+                _ = p.next();
+                var ap: std.ArrayList([]const u8) = .empty;
+                try ap.appendSlice(p.alloc, android.asset_packs);
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try ap.append(p.alloc, try model.normalizeProjectPath(p.alloc, tk.text));
+                }
+                android.asset_packs = ap.items;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "targetProjectPath")) {
+                _ = p.next();
+                if (try readDottedOrScalarValue(p)) |v| android.target_project_path = try model.normalizeProjectPath(p.alloc, v);
+                continue;
+            }
+            if (std.mem.eql(u8, key, "testFixtures")) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        const st = p.peek();
+                        if (st.kind == .eof or st.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (st.kind == .ident and (std.mem.eql(u8, st.text, "enable") or std.mem.eql(u8, st.text, "isEnable"))) {
+                            _ = p.next();
+                            if (try readDottedOrScalarValue(p)) |v| {
+                                if (boolValue(p, v)) |b| android.test_fixtures_enabled = b;
+                            }
+                            continue;
+                        }
+                        p.skipUnknownStatement();
+                    }
+                }
                 continue;
             }
             if (std.mem.eql(u8, key, "signingConfigs")) {
@@ -2781,7 +5082,11 @@ fn parseAndroidBlock(p: *Parser, android: *model.AndroidConfig, kotlin: *model.K
                 _ = p.next();
                 var list: std.ArrayList([]const u8) = .empty;
                 try list.appendSlice(p.alloc, android.packaging_excludes);
-                try parsePackagingBlock(p, &list, key);
+                if (p.matchKind(.dot)) {
+                    try parsePackagingDotted(p, android, &list, key);
+                } else {
+                    try parsePackagingBlock(p, android, &list, key);
+                }
                 android.packaging_excludes = list.items;
                 continue;
             }
@@ -2815,6 +5120,11 @@ fn parseSplitsBlock(p: *Parser, android: *model.AndroidConfig) !void {
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "abi")) {
             _ = p.next();
             try parseAbiSplits(p, android);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "density")) {
+            _ = p.next();
+            try parseDensitySplits(p, android);
             continue;
         }
         try ignoredSetting(p, tok, "splits");
@@ -2890,6 +5200,72 @@ fn parseAbiSplits(p: *Parser, android: *model.AndroidConfig) !void {
     android.abi_splits = .{ .abis = abis.items, .universal = universal };
 }
 
+fn parseDensitySplits(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var enabled = false;
+    var universal = false;
+    var reset = false;
+    var include: std.ArrayList([]const u8) = .empty;
+    var exclude: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind == .ident) {
+            const key = tok.text;
+            const is_enable = std.mem.eql(u8, key, "enable") or std.mem.eql(u8, key, "isEnable");
+            const is_universal = std.mem.eql(u8, key, "universalApk") or std.mem.eql(u8, key, "isUniversalApk");
+            if (is_enable or is_universal) {
+                _ = p.next();
+                var on = false;
+                for (takeStatement(p)) |t| {
+                    if (boolValue(p, t.text)) |b| on = b;
+                }
+                if (is_enable) enabled = on else universal = on;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "reset")) {
+                _ = p.next();
+                _ = takeStatement(p);
+                reset = true;
+                continue;
+            }
+            const is_include = std.mem.eql(u8, key, "include");
+            if (is_include or std.mem.eql(u8, key, "exclude")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (t.kind == .string) try (if (is_include) &include else &exclude).append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+        }
+        try ignoredSetting(p, tok, "splits.density");
+        _ = p.next();
+        p.skipUnknownStatement();
+    }
+    if (!enabled) return;
+    var dens: std.ArrayList([]const u8) = .empty;
+    if (!reset) for ([_][]const u8{ "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi" }) |d| try dens.append(p.alloc, d);
+    for (include.items) |d| {
+        if (!containsString(dens.items, d)) try dens.append(p.alloc, d);
+    }
+    var kept: usize = 0;
+    for (dens.items) |d| {
+        if (containsString(exclude.items, d)) continue;
+        dens.items[kept] = d;
+        kept += 1;
+    }
+    dens.shrinkRetainingCapacity(kept);
+    android.density_splits = .{ .densities = dens.items, .universal = universal };
+}
+
 fn containsString(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;
     return false;
@@ -2897,11 +5273,17 @@ fn containsString(list: []const []const u8, s: []const u8) bool {
 
 /// `packaging { jniLibs { excludes += ... }; resources { excludes += ... } }` and the older `packagingOptions { exclude ... }`.
 /// `excludes` are acted on. `pickFirsts` already matches what the packager does with a duplicate (the first copy wins).
-fn parsePackagingBlock(p: *Parser, excludes: *std.ArrayList([]const u8), scope: []const u8) Allocator.Error!void {
+fn parsePackagingBlock(p: *Parser, android: *model.AndroidConfig, excludes: *std.ArrayList([]const u8), scope: []const u8) Allocator.Error!void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
         return;
     }
+    var merges: std.ArrayList([]const u8) = .empty;
+    try merges.appendSlice(p.alloc, android.packaging.merges);
+    var pick_firsts: std.ArrayList([]const u8) = .empty;
+    try pick_firsts.appendSlice(p.alloc, android.packaging.pick_firsts);
+    var do_not_strip: std.ArrayList([]const u8) = .empty;
+    try do_not_strip.appendSlice(p.alloc, android.packaging.do_not_strip);
     while (true) {
         p.skipSeps();
         const tok = p.peek();
@@ -2915,7 +5297,16 @@ fn parsePackagingBlock(p: *Parser, excludes: *std.ArrayList([]const u8), scope: 
             const nested = std.mem.eql(u8, key, "jniLibs") or std.mem.eql(u8, key, "resources") or std.mem.eql(u8, key, "dex");
             if (nested and p.peekAt(1).kind == .lbrace) {
                 _ = p.next();
-                try parsePackagingBlock(p, excludes, key);
+                android.packaging.merges = merges.items;
+                android.packaging.pick_firsts = pick_firsts.items;
+                android.packaging.do_not_strip = do_not_strip.items;
+                try parsePackagingBlock(p, android, excludes, key);
+                merges = .empty;
+                try merges.appendSlice(p.alloc, android.packaging.merges);
+                pick_firsts = .empty;
+                try pick_firsts.appendSlice(p.alloc, android.packaging.pick_firsts);
+                do_not_strip = .empty;
+                try do_not_strip.appendSlice(p.alloc, android.packaging.do_not_strip);
                 continue;
             }
             // `resources.excludes += "x"`
@@ -2924,11 +5315,46 @@ fn parsePackagingBlock(p: *Parser, excludes: *std.ArrayList([]const u8), scope: 
                 _ = p.next();
                 continue;
             }
-            const is_exclude = std.mem.eql(u8, key, "excludes") or std.mem.eql(u8, key, "exclude");
-            if (is_exclude or std.mem.eql(u8, key, "pickFirsts") or std.mem.eql(u8, key, "pickFirst")) {
+            if (std.mem.eql(u8, key, "excludes") or std.mem.eql(u8, key, "exclude")) {
                 _ = p.next();
                 for (takeStatement(p)) |t| {
-                    if (is_exclude and t.kind == .string) try excludes.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                    if (t.kind == .string) try excludes.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, key, "pickFirsts") or std.mem.eql(u8, key, "pickFirst")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (t.kind == .string) try pick_firsts.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, key, "merges") or std.mem.eql(u8, key, "merge")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (t.kind == .string) try merges.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, key, "doNotStrip") or std.mem.eql(u8, key, "keepDebugSymbols")) {
+                _ = p.next();
+                for (takeStatement(p)) |t| {
+                    if (t.kind == .string) try do_not_strip.append(p.alloc, try p.alloc.dupe(u8, t.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, key, "useLegacyPackaging")) {
+                _ = p.next();
+                var on: ?bool = null;
+                for (takeStatement(p)) |t| {
+                    if (boolValue(p, t.text)) |b| on = b;
+                }
+                if (on) |b| {
+                    if (std.mem.eql(u8, scope, "dex")) {
+                        android.packaging.dex_use_legacy_packaging = b;
+                    } else {
+                        android.packaging.jni_use_legacy_packaging = b;
+                    }
                 }
                 continue;
             }
@@ -2937,6 +5363,9 @@ fn parsePackagingBlock(p: *Parser, excludes: *std.ArrayList([]const u8), scope: 
         _ = p.next();
         p.skipUnknownStatement();
     }
+    android.packaging.merges = merges.items;
+    android.packaging.pick_firsts = pick_firsts.items;
+    android.packaging.do_not_strip = do_not_strip.items;
 }
 
 /// `firebaseCrashlytics { mappingFileUploadEnabled true; nativeSymbolUploadEnabled true }`.
@@ -3015,17 +5444,21 @@ fn parseBuildConfigField(p: *Parser, at: Token, list: *std.ArrayList(model.Build
     for (takeStatement(p)) |tk| {
         if (tk.kind != .comma and tk.kind != .newline and tk.kind != .lparen and tk.kind != .rparen) try args.append(p.alloc, tk);
     }
-    // Only literals: three strings and no ${...} interpolation.
+    // Only literals (after known-variable interpolation): three strings and no unresolved ${...}.
+    const interp_val = if (args.items.len == 3 and args.items[2].kind == .string)
+        try interpolateString(p, args.items[2])
+    else
+        "";
     if (args.items.len == 3 and
         args.items[0].kind == .string and
         args.items[1].kind == .string and
         args.items[2].kind == .string and
-        std.mem.indexOf(u8, args.items[2].text, "${") == null)
+        std.mem.indexOf(u8, interp_val, "${") == null)
     {
         try list.append(p.alloc, .{
             .type_name = try p.alloc.dupe(u8, args.items[0].text),
             .name = try p.alloc.dupe(u8, args.items[1].text),
-            .value_expr = try p.alloc.dupe(u8, args.items[2].text),
+            .value_expr = try p.alloc.dupe(u8, interp_val),
         });
     } else if (args.items.len >= 2) {
         const name = args.items[1].text;
@@ -3043,6 +5476,327 @@ fn parseMissingDimension(p: *Parser, list: *std.ArrayList(model.KeyValPair)) !vo
     }
 }
 
+fn parseResValueEntry(p: *Parser, list: *std.ArrayList(model.ResValueEntry)) !void {
+    var args: std.ArrayList([]const u8) = .empty;
+    for (takeStatement(p)) |tk| {
+        if (tk.kind == .string) try args.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+    }
+    if (args.items.len >= 3) {
+        try list.append(p.alloc, .{
+            .res_type = args.items[0],
+            .name = args.items[1],
+            .value = args.items[2],
+        });
+    }
+}
+
+fn parseSourceSetsBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var sets: std.ArrayList(model.SourceSetOverride) = .empty;
+    try sets.appendSlice(p.alloc, android.source_sets);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof) break;
+        if (tok.kind == .rbrace) {
+            _ = p.next();
+            break;
+        }
+        if (tok.kind != .ident and tok.kind != .string) {
+            _ = p.next();
+            continue;
+        }
+        var name = p.next().text;
+        const wrapped = std.mem.eql(u8, name, "named") or std.mem.eql(u8, name, "getByName") or std.mem.eql(u8, name, "create") or std.mem.eql(u8, name, "maybeCreate");
+        if (wrapped and p.peek().kind == .lparen) {
+            _ = p.next();
+            if (p.peek().kind == .string) name = p.next().text;
+            while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+            _ = p.matchKind(.rparen);
+        }
+        if (!p.matchKind(.lbrace)) {
+            p.skipUnknownStatement();
+            continue;
+        }
+        var java_d: std.ArrayList([]const u8) = .empty;
+        var kt_d: std.ArrayList([]const u8) = .empty;
+        var res_d: std.ArrayList([]const u8) = .empty;
+        var assets_d: std.ArrayList([]const u8) = .empty;
+        var jni_d: std.ArrayList([]const u8) = .empty;
+        var aidl_d: std.ArrayList([]const u8) = .empty;
+        var mf: ?[]const u8 = null;
+        while (true) {
+            p.skipSeps();
+            const st = p.peek();
+            if (st.kind == .eof or st.kind == .rbrace) {
+                _ = p.matchKind(.rbrace);
+                break;
+            }
+            if (st.kind == .ident) {
+                const k = p.next().text;
+                const dst: ?*std.ArrayList([]const u8) =
+                    if (std.mem.eql(u8, k, "java")) &java_d
+                    else if (std.mem.eql(u8, k, "kotlin")) &kt_d
+                    else if (std.mem.eql(u8, k, "res")) &res_d
+                    else if (std.mem.eql(u8, k, "assets")) &assets_d
+                    else if (std.mem.eql(u8, k, "jniLibs")) &jni_d
+                    else if (std.mem.eql(u8, k, "aidl")) &aidl_d
+                    else null;
+                if (dst) |list| {
+                    if (p.matchKind(.lbrace)) {
+                        while (true) {
+                            p.skipSeps();
+                            if (p.peek().kind == .eof or p.peek().kind == .rbrace) {
+                                _ = p.matchKind(.rbrace);
+                                break;
+                            }
+                            for (takeStatement(p)) |tk| {
+                                if (tk.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+                            }
+                        }
+                    } else {
+                        for (takeStatement(p)) |tk| {
+                            if (tk.kind == .string) try list.append(p.alloc, try p.alloc.dupe(u8, try interpolateString(p, tk)));
+                        }
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, k, "manifest")) {
+                    for (takeStatement(p)) |tk| {
+                        if (tk.kind == .string) mf = try p.alloc.dupe(u8, try interpolateString(p, tk));
+                    }
+                    continue;
+                }
+            }
+            p.skipUnknownStatement();
+        }
+        try sets.append(p.alloc, .{
+            .name = try p.alloc.dupe(u8, name),
+            .java_dirs = java_d.items,
+            .kotlin_dirs = kt_d.items,
+            .res_dirs = res_d.items,
+            .assets_dirs = assets_d.items,
+            .jni_libs_dirs = jni_d.items,
+            .aidl_dirs = aidl_d.items,
+            .manifest_file = mf,
+        });
+    }
+    android.source_sets = sets.items;
+}
+
+fn parseAndroidResourcesBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    var nc: std.ArrayList([]const u8) = .empty;
+    try nc.appendSlice(p.alloc, android.android_resources.no_compress);
+    var ap: std.ArrayList([]const u8) = .empty;
+    try ap.appendSlice(p.alloc, android.android_resources.additional_parameters);
+    var lf: std.ArrayList([]const u8) = .empty;
+    try lf.appendSlice(p.alloc, android.android_resources.locale_filters);
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "noCompress")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try nc.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "ignoreAssetsPattern")) {
+                if (try readDottedOrScalarValue(p)) |v| android.android_resources.ignore_assets_pattern = v;
+                continue;
+            }
+            if (std.mem.eql(u8, k, "additionalParameters")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try ap.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "cruncherEnabled") or std.mem.eql(u8, k, "isCruncherEnabled")) {
+                if (try readDottedOrScalarValue(p)) |v| android.android_resources.cruncher_enabled = boolValue(p, v);
+                continue;
+            }
+            if (std.mem.eql(u8, k, "localeFilters") or std.mem.eql(u8, k, "resourceConfigurations") or std.mem.eql(u8, k, "resConfigs")) {
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try lf.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "generateLocaleConfig")) {
+                if (try readDottedOrScalarValue(p)) |v| {
+                    if (boolValue(p, v)) |b| android.android_resources.generate_locale_config = b;
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+    android.android_resources.no_compress = nc.items;
+    android.android_resources.additional_parameters = ap.items;
+    android.android_resources.locale_filters = lf.items;
+}
+
+fn parseAssetPackBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "packName")) {
+                if (try readDottedOrScalarValue(p)) |v| android.asset_pack_name = v;
+                continue;
+            }
+            if (std.mem.eql(u8, k, "dynamicDelivery") and p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    const st = p.peek();
+                    if (st.kind == .eof or st.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (st.kind == .ident and std.mem.eql(u8, st.text, "deliveryType")) {
+                        _ = p.next();
+                        if (try readDottedOrScalarValue(p)) |v| android.asset_pack_delivery = v;
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+}
+
+fn parseAndroidPublishingBlock(p: *Parser, pub_cfg: *model.AndroidPublishingConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            if (std.mem.eql(u8, k, "singleVariant")) {
+                if (p.matchKind(.lparen)) {
+                    if (p.expectStringOrIdentValue()) |sv| pub_cfg.single_variant = try p.alloc.dupe(u8, sv);
+                    while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                    _ = p.matchKind(.rparen);
+                } else if (p.expectStringOrIdentValue()) |sv| {
+                    pub_cfg.single_variant = try p.alloc.dupe(u8, sv);
+                }
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        const st = p.peek();
+                        if (st.kind == .eof or st.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (st.kind == .ident and std.mem.eql(u8, st.text, "withSourcesJar")) pub_cfg.with_sources_jar = true;
+                        if (st.kind == .ident and std.mem.eql(u8, st.text, "withJavadocJar")) pub_cfg.with_javadoc_jar = true;
+                        _ = p.next();
+                        p.skipUnknownStatement();
+                    }
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, k, "multipleVariants")) {
+                if (p.matchKind(.lparen)) {
+                    while (p.peek().kind != .eof and p.peek().kind != .rparen) _ = p.next();
+                    _ = p.matchKind(.rparen);
+                }
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        const st = p.peek();
+                        if (st.kind == .eof or st.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (st.kind == .ident and std.mem.eql(u8, st.text, "allVariants")) pub_cfg.all_variants = true;
+                        if (st.kind == .ident and std.mem.eql(u8, st.text, "withSourcesJar")) pub_cfg.with_sources_jar = true;
+                        if (st.kind == .ident and std.mem.eql(u8, st.text, "withJavadocJar")) pub_cfg.with_javadoc_jar = true;
+                        _ = p.next();
+                        p.skipUnknownStatement();
+                    }
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+}
+
+fn parseBundleBlock(p: *Parser, android: *model.AndroidConfig) !void {
+    if (!p.matchKind(.lbrace)) {
+        p.skipUnknownStatement();
+        return;
+    }
+    while (true) {
+        p.skipSeps();
+        const tok = p.peek();
+        if (tok.kind == .eof or tok.kind == .rbrace) {
+            _ = p.matchKind(.rbrace);
+            break;
+        }
+        if (tok.kind == .ident) {
+            const k = p.next().text;
+            const slot: ?*?bool =
+                if (std.mem.eql(u8, k, "language")) &android.bundle.language_split
+                else if (std.mem.eql(u8, k, "density")) &android.bundle.density_split
+                else if (std.mem.eql(u8, k, "abi")) &android.bundle.abi_split
+                else if (std.mem.eql(u8, k, "texture")) &android.bundle.texture_split
+                else if (std.mem.eql(u8, k, "deviceTier")) &android.bundle.device_tier_split
+                else if (std.mem.eql(u8, k, "countrySet")) &android.bundle.country_set_split
+                else if (std.mem.eql(u8, k, "storeArchive")) &android.bundle.store_archive
+                else null;
+            if (slot != null and p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    const st = p.peek();
+                    if (st.kind == .eof or st.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (st.kind == .ident and (std.mem.eql(u8, st.text, "enableSplit") or std.mem.eql(u8, st.text, "enable"))) {
+                        _ = p.next();
+                        if (try readDottedOrScalarValue(p)) |v| slot.?.* = boolValue(p, v);
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+                continue;
+            }
+        }
+        p.skipUnknownStatement();
+    }
+}
+
 fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
@@ -3054,6 +5808,12 @@ fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
     for (android.manifest_placeholders) |x| try ph_list.append(p.alloc, x);
     var bc_list: std.ArrayList(model.BuildConfigEntry) = .empty;
     for (android.build_config_fields) |x| try bc_list.append(p.alloc, x);
+    var rv_list: std.ArrayList(model.ResValueEntry) = .empty;
+    for (android.res_values) |x| try rv_list.append(p.alloc, x);
+    var cpg_list: std.ArrayList([]const u8) = .empty;
+    for (android.consumer_proguard_files) |x| try cpg_list.append(p.alloc, x);
+    var lf_list: std.ArrayList([]const u8) = .empty;
+    for (android.android_resources.locale_filters) |x| try lf_list.append(p.alloc, x);
 
     while (true) {
         p.skipSeps();
@@ -3101,6 +5861,31 @@ fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
                 try parseManifestPlaceholderEntry(p, &ph_list);
                 continue;
             }
+            if (std.mem.eql(u8, dt.text, "externalNativeBuild")) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    while (true) {
+                        p.skipSeps();
+                        const et = p.peek();
+                        if (et.kind == .eof or et.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (et.kind == .ident and std.mem.eql(u8, et.text, "cmake")) {
+                            _ = p.next();
+                            try parseNativeBuildFlagsBlock(p, &android.cmake_flags, null, true);
+                            continue;
+                        }
+                        if (et.kind == .ident and std.mem.eql(u8, et.text, "ndkBuild")) {
+                            _ = p.next();
+                            try parseNativeBuildFlagsBlock(p, &android.ndk_build_flags, null, false);
+                            continue;
+                        }
+                        p.skipUnknownStatement();
+                    }
+                }
+                continue;
+            }
             if (std.mem.eql(u8, dt.text, "javaCompileOptions")) {
                 _ = p.next();
                 try parseProcessorArgs(p, android);
@@ -3138,6 +5923,57 @@ fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
                 try parseBuildConfigField(p, dt, &bc_list);
                 continue;
             }
+            if (std.mem.eql(u8, dt.text, "resValue")) {
+                _ = p.next();
+                try parseResValueEntry(p, &rv_list);
+                continue;
+            }
+            if (std.mem.eql(u8, dt.text, "consumerProguardFiles") or std.mem.eql(u8, dt.text, "consumerProguardFile")) {
+                _ = p.next();
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try cpg_list.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, dt.text, "resourceConfigurations") or std.mem.eql(u8, dt.text, "resConfigs")) {
+                _ = p.next();
+                for (takeStatement(p)) |tk| {
+                    if (tk.kind == .string) try lf_list.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, dt.text, "vectorDrawables")) {
+                _ = p.next();
+                if (p.matchKind(.lbrace)) {
+                    var gd: std.ArrayList([]const u8) = .empty;
+                    try gd.appendSlice(p.alloc, android.vector_drawables.generated_densities);
+                    while (true) {
+                        p.skipSeps();
+                        const vt = p.peek();
+                        if (vt.kind == .eof or vt.kind == .rbrace) {
+                            _ = p.matchKind(.rbrace);
+                            break;
+                        }
+                        if (vt.kind == .ident and std.mem.eql(u8, vt.text, "useSupportLibrary")) {
+                            _ = p.next();
+                            if (try readDottedOrScalarValue(p)) |v| {
+                                if (boolValue(p, v)) |b| android.vector_drawables.use_support_library = b;
+                            }
+                            continue;
+                        }
+                        if (vt.kind == .ident and std.mem.eql(u8, vt.text, "generatedDensities")) {
+                            _ = p.next();
+                            for (takeStatement(p)) |tk| {
+                                if (tk.kind == .string) try gd.append(p.alloc, try p.alloc.dupe(u8, tk.text));
+                            }
+                            continue;
+                        }
+                        p.skipUnknownStatement();
+                    }
+                    android.vector_drawables.generated_densities = gd.items;
+                }
+                continue;
+            }
             if (std.mem.eql(u8, dt.text, "firebaseCrashlytics")) {
                 _ = p.next();
                 try parseCrashlyticsBlock(p, &android.crashlytics_mapping_upload, &android.crashlytics_native_symbols);
@@ -3160,6 +5996,9 @@ fn parseDefaultConfigBlock(p: *Parser, android: *model.AndroidConfig) !void {
     if (abi_list.items.len > 0) android.abi_filters = try abi_list.toOwnedSlice(p.alloc);
     if (ph_list.items.len > 0) android.manifest_placeholders = try ph_list.toOwnedSlice(p.alloc);
     if (bc_list.items.len > 0) android.build_config_fields = try bc_list.toOwnedSlice(p.alloc);
+    if (rv_list.items.len > 0) android.res_values = try rv_list.toOwnedSlice(p.alloc);
+    if (cpg_list.items.len > 0) android.consumer_proguard_files = try cpg_list.toOwnedSlice(p.alloc);
+    if (lf_list.items.len > 0) android.android_resources.locale_filters = try lf_list.toOwnedSlice(p.alloc);
 }
 
 fn parseExternalNativeBuildBlock(p: *Parser, android: *model.AndroidConfig) !void {
@@ -3176,34 +6015,12 @@ fn parseExternalNativeBuildBlock(p: *Parser, android: *model.AndroidConfig) !voi
         }
         if (tok.kind == .ident and std.mem.eql(u8, tok.text, "cmake")) {
             _ = p.next();
-            if (p.matchKind(.lbrace)) {
-                while (true) {
-                    p.skipSeps();
-                    const ct = p.peek();
-                    if (ct.kind == .eof or ct.kind == .rbrace) {
-                        _ = p.matchKind(.rbrace);
-                        break;
-                    }
-                    if (ct.kind == .ident and std.mem.eql(u8, ct.text, "path")) {
-                        _ = p.next();
-                        _ = p.matchKind(.eq);
-                        if (p.peek().kind == .ident and std.mem.eql(u8, p.peek().text, "file")) {
-                            _ = p.next();
-                            if (p.matchKind(.lparen)) {
-                                if (p.peek().kind == .string) {
-                                    android.cmake_path = try p.alloc.dupe(u8, p.next().text);
-                                }
-                                _ = p.matchKind(.rparen);
-                            }
-                        } else if (p.peek().kind == .string) {
-                            android.cmake_path = try p.alloc.dupe(u8, p.next().text);
-                        }
-                        continue;
-                    }
-                    _ = p.next();
-                    p.skipUnknownStatement();
-                }
-            }
+            try parseNativeBuildFlagsBlock(p, &android.cmake_flags, android, true);
+            continue;
+        }
+        if (tok.kind == .ident and std.mem.eql(u8, tok.text, "ndkBuild")) {
+            _ = p.next();
+            try parseNativeBuildFlagsBlock(p, &android.ndk_build_flags, android, false);
             continue;
         }
         _ = p.next();
@@ -3229,6 +6046,7 @@ fn parseBuildFeaturesBlock(p: *Parser, android: *model.AndroidConfig) !void {
                 .{ "compose", &android.compose_enabled },
                 .{ "buildConfig", &android.build_config_enabled },
                 .{ "prefab", &android.prefab_enabled },
+                .{ "prefabPublishing", &android.prefab_publishing_enabled },
                 .{ "aidl", &android.aidl_enabled },
                 .{ "viewBinding", &android.view_binding_enabled },
                 .{ "dataBinding", &android.data_binding_enabled },
@@ -3253,8 +6071,8 @@ fn parseBuildFeaturesBlock(p: *Parser, android: *model.AndroidConfig) !void {
     }
 }
 
-/// Java versions do not change the dex, so only the other options matter.
-fn parseCompileOptionsBlock(p: *Parser) !void {
+/// Java versions do not change the dex; desugaring flag is read and other options warn.
+fn parseCompileOptionsBlock(p: *Parser, android: *model.AndroidConfig) !void {
     if (!p.matchKind(.lbrace)) {
         p.skipUnknownStatement();
         return;
@@ -3268,6 +6086,12 @@ fn parseCompileOptionsBlock(p: *Parser) !void {
         }
         _ = p.next();
         const rest = takeStatement(p);
+        if (tok.kind == .ident and (std.mem.eql(u8, tok.text, "coreLibraryDesugaringEnabled") or std.mem.eql(u8, tok.text, "isCoreLibraryDesugaringEnabled"))) {
+            if (rest.len > 0) {
+                if (boolValue(p, rest[rest.len - 1].text)) |b| android.core_library_desugaring_enabled = b;
+            }
+            continue;
+        }
         var harmless = tok.kind != .ident or (rest.len > 0 and std.mem.eql(u8, rest[rest.len - 1].text, "false"));
         for ([_][]const u8{ "sourceCompatibility", "targetCompatibility", "encoding", "incremental" }) |name| {
             if (std.mem.eql(u8, tok.text, name)) harmless = true;
@@ -3283,6 +6107,11 @@ fn parseLintBlock(p: *Parser, android: *model.AndroidConfig) !void {
         return;
     }
     var disable: std.ArrayList([]const u8) = .empty;
+    var check_only: std.ArrayList([]const u8) = .empty;
+    var enable: std.ArrayList([]const u8) = .empty;
+    var error_ids: std.ArrayList([]const u8) = .empty;
+    var warning_ids: std.ArrayList([]const u8) = .empty;
+    var fatal_ids: std.ArrayList([]const u8) = .empty;
     while (true) {
         p.skipSeps();
         const tok = p.peek();
@@ -3298,21 +6127,42 @@ fn parseLintBlock(p: *Parser, android: *model.AndroidConfig) !void {
         } else if (std.mem.eql(u8, tok.text, "warningsAsErrors") or std.mem.eql(u8, tok.text, "isWarningsAsErrors")) {
             if (std.mem.eql(u8, last, "true")) android.lint_warnings_as_errors = true;
         } else if (std.mem.eql(u8, tok.text, "disable")) {
-            for (rest) |t| {
-                if (t.kind == .string) try disable.append(p.alloc, try p.alloc.dupe(u8, t.text));
-            }
+            for (rest) |t| if (t.kind == .string) try disable.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "checkOnly")) {
+            for (rest) |t| if (t.kind == .string) try check_only.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "enable")) {
+            for (rest) |t| if (t.kind == .string) try enable.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "error")) {
+            for (rest) |t| if (t.kind == .string) try error_ids.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "warning")) {
+            for (rest) |t| if (t.kind == .string) try warning_ids.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "fatal")) {
+            for (rest) |t| if (t.kind == .string) try fatal_ids.append(p.alloc, try p.alloc.dupe(u8, t.text));
+        } else if (std.mem.eql(u8, tok.text, "sarifReport") or std.mem.eql(u8, tok.text, "isSarifReport")) {
+            if (std.mem.eql(u8, last, "true")) android.lint_sarif_report = true;
+        } else if (std.mem.eql(u8, tok.text, "xmlReport") or std.mem.eql(u8, tok.text, "isXmlReport")) {
+            if (std.mem.eql(u8, last, "true")) android.lint_xml_report = true;
+        } else if (std.mem.eql(u8, tok.text, "lintConfig")) {
+            for (rest) |t| if (t.kind == .string) {
+                android.lint_config = try p.alloc.dupe(u8, t.text);
+            };
         } else if (std.mem.eql(u8, tok.text, "baseline")) {
             for (rest) |t| {
                 if (t.kind == .string) android.lint_baseline = try p.alloc.dupe(u8, t.text);
             }
         } else {
             // Report-format switches change nothing about the result.
-            for ([_][]const u8{ "checkReleaseBuilds", "isCheckReleaseBuilds", "checkDependencies", "htmlReport", "xmlReport", "textReport", "quiet" }) |name| {
+            for ([_][]const u8{ "checkReleaseBuilds", "isCheckReleaseBuilds", "checkDependencies", "htmlReport", "textReport", "quiet" }) |name| {
                 if (std.mem.eql(u8, tok.text, name)) break;
             } else try ignoredSetting(p, tok, "lint");
         }
     }
     android.lint_disable = disable.items;
+    android.lint_check_only = check_only.items;
+    android.lint_enable = enable.items;
+    android.lint_error = error_ids.items;
+    android.lint_warning = warning_ids.items;
+    android.lint_fatal = fatal_ids.items;
 }
 
 const Call = struct { name: []const u8, args: []const []const u8 };
@@ -3420,6 +6270,24 @@ fn parseOverlayBlock(p: *Parser, kind: OverlayKind, list: *[]const model.Overlay
             _ = p.matchKind(.rparen);
         }
         const configures_all = std.mem.eql(u8, name, "all") or std.mem.eql(u8, name, "configureEach");
+        if (configures_all and p.peek().kind == .lbrace) {
+            const common = try parseOverlayEntry(p, kind, "");
+            if (kind == .build_type) {
+                for ([_][]const u8{ "debug", "release" }) |def_bt| {
+                    var exists = false;
+                    for (found.items) |f| if (std.mem.eql(u8, f.name, def_bt)) {
+                        exists = true;
+                    };
+                    if (!exists) try found.append(p.alloc, .{ .name = def_bt });
+                }
+            }
+            for (found.items) |*ov| {
+                const orig_name = ov.name;
+                ov.* = try ov.merge(p.alloc, common);
+                ov.name = orig_name;
+            }
+            continue;
+        }
         if (name.len == 0 or configures_all or p.peek().kind != .lbrace) {
             if (configures_all) try ignoredSetting(p, tok, kind.label());
             // `create("x")` with no block still declares x.
@@ -3436,8 +6304,10 @@ fn parseOverlayEntry(p: *Parser, kind: OverlayKind, name: []const u8) !model.Ove
     var o: model.Overlay = .{ .name = name };
     if (!p.matchKind(.lbrace)) return o;
     var pro: std.ArrayList([]const u8) = .empty;
+    var cpro: std.ArrayList([]const u8) = .empty;
     var placeholders: std.ArrayList(model.KeyValPair) = .empty;
     var fields: std.ArrayList(model.BuildConfigEntry) = .empty;
+    var res_vals: std.ArrayList(model.ResValueEntry) = .empty;
     var missing: std.ArrayList(model.KeyValPair) = .empty;
 
     while (true) {
@@ -3536,9 +6406,40 @@ fn parseOverlayEntry(p: *Parser, kind: OverlayKind, name: []const u8) !model.Ove
         } else if (std.mem.eql(u8, key, "buildConfigField")) {
             _ = p.next();
             try parseBuildConfigField(p, tok, &fields);
+        } else if (std.mem.eql(u8, key, "resValue")) {
+            _ = p.next();
+            try parseResValueEntry(p, &res_vals);
+        } else if (is(key, &.{ "consumerProguardFile", "consumerProguardFiles" })) {
+            _ = p.next();
+            for (takeStatement(p)) |t| {
+                if (t.kind == .string) try cpro.append(p.alloc, try p.alloc.dupe(u8, t.text));
+            }
         } else if (std.mem.eql(u8, key, "missingDimensionStrategy")) {
             _ = p.next();
             try parseMissingDimension(p, &missing);
+        } else if (std.mem.eql(u8, key, "externalNativeBuild")) {
+            _ = p.next();
+            if (p.matchKind(.lbrace)) {
+                while (true) {
+                    p.skipSeps();
+                    const et = p.peek();
+                    if (et.kind == .eof or et.kind == .rbrace) {
+                        _ = p.matchKind(.rbrace);
+                        break;
+                    }
+                    if (et.kind == .ident and std.mem.eql(u8, et.text, "cmake")) {
+                        _ = p.next();
+                        try parseNativeBuildFlagsBlock(p, &o.cmake_flags, null, true);
+                        continue;
+                    }
+                    if (et.kind == .ident and std.mem.eql(u8, et.text, "ndkBuild")) {
+                        _ = p.next();
+                        try parseNativeBuildFlagsBlock(p, &o.ndk_build_flags, null, false);
+                        continue;
+                    }
+                    p.skipUnknownStatement();
+                }
+            }
         } else if (std.mem.eql(u8, key, "firebaseCrashlytics")) {
             _ = p.next();
             try parseCrashlyticsBlock(p, &o.crashlytics_mapping_upload, &o.crashlytics_native_symbols);
@@ -3550,8 +6451,10 @@ fn parseOverlayEntry(p: *Parser, kind: OverlayKind, name: []const u8) !model.Ove
         }
     }
     o.proguard_files = pro.items;
+    o.consumer_proguard_files = cpro.items;
     o.manifest_placeholders = placeholders.items;
     o.build_config_fields = fields.items;
+    o.res_values = res_vals.items;
     o.missing_dimensions = missing.items;
     return o;
 }
@@ -3877,7 +6780,7 @@ test "settings the native build ignores are recorded, supported ones are not" {
     const kts =
         \\android {
         \\    namespace = "com.ex"
-        \\    defaultConfig { buildConfigField("String", "K", "\\"${key}\\""); resValue("string", "a", "b") }
+        \\    defaultConfig { buildConfigField("String", "K", "\\"${key}\\""); renderscriptTargetApi = 21; resValue("string", "a", "b") }
         \\    flavorDimensions += "tier"
         \\    productFlavors { create("free") { dimension = "tier" } }
         \\    signingConfigs { create("release") { storeFile = file("k.jks") } }
@@ -3890,6 +6793,7 @@ test "settings the native build ignores are recorded, supported ones are not" {
     var seen: std.ArrayList(u8) = .empty;
     for (parsed.compat_issues.items) |ci| try seen.print(arena.allocator(), "{s}@{d};", .{ ci.code, ci.line });
     try testing.expectEqualStrings("IGNORED_BUILD_CONFIG@3;IGNORED_SETTING@3;COMPAT_ANDROID@1;", seen.items);
+    try testing.expectEqual(@as(usize, 1), parsed.project_patch.android.res_values.len);
 }
 
 test "settings outside android and inside compileOptions and lint are recorded" {
@@ -3901,7 +6805,7 @@ test "settings outside android and inside compileOptions and lint are recorded" 
     const cat = try version_catalog.parse(arena.allocator(), "[versions]\n");
     const kts =
         \\android {
-        \\    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; isCoreLibraryDesugaringEnabled = true }
+        \\    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; isCoreLibraryDesugaringEnabled = true; unknownFlag = true }
         \\    lint { abortOnError = false; warningsAsErrors = true; disable += "NewApi"; checkOnly += "X" }
         \\}
         \\spotless { ratchetFrom = "main" }
@@ -3909,10 +6813,12 @@ test "settings outside android and inside compileOptions and lint are recorded" 
     const parsed = try parseBuildScriptWithCatalog(arena.allocator(), kts, "app/build.gradle.kts", &cat, &diags);
     var seen: std.ArrayList(u8) = .empty;
     for (parsed.compat_issues.items) |ci| try seen.print(arena.allocator(), "{s}@{d};", .{ ci.code, ci.line });
-    try testing.expectEqualStrings("IGNORED_SETTING@2;IGNORED_SETTING@3;COMPAT_ANDROID@1;COMPAT_DSL@5;", seen.items);
+    try testing.expectEqualStrings("IGNORED_SETTING@2;COMPAT_ANDROID@1;COMPAT_DSL@5;", seen.items);
     const android = parsed.project_patch.android;
+    try testing.expect(android.core_library_desugaring_enabled);
     try testing.expect(!android.lint_abort_on_error and android.lint_warnings_as_errors);
     try testing.expectEqualStrings("NewApi", android.lint_disable[0]);
+    try testing.expectEqualStrings("X", android.lint_check_only[0]);
 }
 
 test "repository credentials are read in their usual forms" {
@@ -4196,4 +7102,615 @@ test "firebaseCrashlytics switches are read for build types and defaultConfig" {
         if (std.mem.eql(u8, ci.code, "IGNORED_SETTING")) ignored += 1;
     }
     try testing.expectEqual(@as(usize, 1), ignored);
+}
+
+test "Phase 1 DSL: interpolation, ext/def/val/extra, apply from, includeBuild, tasks.register, enforcedPlatform, strictly/reject, toolchain" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+
+    const settings = try parseSettings(a,
+        \\rootProject.name = "comp-demo"
+        \\include(":app")
+        \\includeBuild("shared-lib")
+        \\includeBuild("build-logic") {
+        \\    dependencySubstitution {}
+        \\}
+    , "settings.gradle.kts", &diags);
+    try testing.expectEqual(@as(usize, 2), settings.included_builds.items.len);
+    try testing.expectEqualStrings("shared-lib", settings.included_builds.items[0]);
+    try testing.expectEqualStrings("build-logic", settings.included_builds.items[1]);
+
+    var known = std.StringHashMap([]const u8).init(a);
+    try known.put("cliVer", "2.11.0");
+    try known.put("apiHost", "https://example.test");
+
+    const kts = try parseBuildScriptWithContext(a,
+        \\plugins { java }
+        \\val guavaVer = "33.0.0-jre"
+        \\ext.extraVer = "1.2.3"
+        \\extra["tagVer"] = "4.5.6"
+        \\apply(from = "$rootDir/gradle/common.gradle.kts")
+        \\java {
+        \\    toolchain {
+        \\        languageVersion.set(JavaLanguageVersion.of(21))
+        \\    }
+        \\}
+        \\dependencies {
+        \\    implementation("com.google.code.gson:gson:$cliVer")
+        \\    implementation("com.google.guava:guava:${guavaVer}")
+        \\    implementation("org.example:extra:$extraVer")
+        \\    implementation("org.example:tag:$tagVer")
+        \\    implementation(enforcedPlatform("org.example:bom:1.0.0"))
+        \\    implementation("org.example:pinned") {
+        \\        version {
+        \\            strictly("2.0.0")
+        \\            reject("2.0.1", "2.0.2")
+        \\        }
+        \\    }
+        \\}
+        \\tasks.register<Exec>("genCode") {
+        \\    dependsOn("classes")
+        \\    workingDir("sub")
+        \\    commandLine("echo", "$extraVer")
+        \\}
+        \\tasks.register("copyAssets", Copy::class) {
+        \\    from("src/assets")
+        \\    into("build/assets")
+        \\}
+        \\android {
+        \\    defaultConfig {
+        \\        buildConfigField("String", "API_HOST", "\"$apiHost\"")
+        \\    }
+        \\}
+    , "app/build.gradle.kts", null, &known, &diags);
+
+    try testing.expectEqual(@as(usize, 1), kts.applied_scripts.items.len);
+    try testing.expectEqualStrings("$rootDir/gradle/common.gradle.kts", kts.applied_scripts.items[0]);
+    try testing.expectEqual(@as(?u16, 21), kts.project_patch.java.toolchain_version);
+    try testing.expectEqualStrings("33.0.0-jre", kts.ext_vars.get("guavaVer").?);
+    try testing.expectEqualStrings("1.2.3", kts.ext_vars.get("extraVer").?);
+    try testing.expectEqualStrings("4.5.6", kts.ext_vars.get("tagVer").?);
+
+    const deps = kts.project_patch.dependencies.items;
+    try testing.expectEqual(@as(usize, 6), deps.len);
+    try testing.expectEqualStrings("2.11.0", deps[0].target.external.version);
+    try testing.expectEqualStrings("33.0.0-jre", deps[1].target.external.version);
+    try testing.expectEqualStrings("1.2.3", deps[2].target.external.version);
+    try testing.expectEqualStrings("4.5.6", deps[3].target.external.version);
+    try testing.expect(deps[4].target.external.is_platform);
+    try testing.expect(deps[4].target.external.is_enforced_platform);
+    try testing.expectEqualStrings("2.0.0", deps[5].target.external.strict_version.?);
+    try testing.expectEqualStrings("2.0.0", deps[5].target.external.version);
+    try testing.expectEqual(@as(usize, 2), deps[5].target.external.rejected_versions.len);
+    try testing.expectEqualStrings("2.0.1", deps[5].target.external.rejected_versions[0]);
+    try testing.expectEqualStrings("\"https://example.test\"", kts.project_patch.android.build_config_fields[0].value_expr);
+
+    try testing.expectEqual(@as(usize, 2), kts.project_patch.custom_tasks.items.len);
+    const t0 = kts.project_patch.custom_tasks.items[0];
+    try testing.expectEqualStrings("genCode", t0.name);
+    try testing.expectEqualStrings("echo", t0.argv[0]);
+    try testing.expectEqualStrings("1.2.3", t0.argv[1]);
+    try testing.expectEqualStrings("sub", t0.working_dir.?);
+    try testing.expectEqualStrings("classes", t0.depends_on[0]);
+    const t1 = kts.project_patch.custom_tasks.items[1];
+    try testing.expectEqualStrings("copyAssets", t1.name);
+    try testing.expectEqualStrings("src/assets", t1.copy_from.?);
+    try testing.expectEqualStrings("build/assets", t1.copy_into.?);
+
+    var bad_task_issues: usize = 0;
+    for (kts.compat_issues.items) |ci| {
+        if (std.mem.eql(u8, ci.code, "COMPAT_TASK") or std.mem.eql(u8, ci.code, "COMPAT_APPLY")) bad_task_issues += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), bad_task_issues);
+
+    // Groovy single-quoted strings remain literal (no interpolation)
+    const gr = try parseBuildScriptWithContext(a,
+        \\dependencies {
+        \\    implementation 'org.example:lit:$cliVer'
+        \\    implementation "org.example:exp:$cliVer"
+        \\}
+    , "build.gradle", null, &known, &diags);
+    try testing.expectEqualStrings("$cliVer", gr.project_patch.dependencies.items[0].target.external.version);
+    try testing.expectEqualStrings("2.11.0", gr.project_patch.dependencies.items[1].target.external.version);
+}
+
+test "Wave 1 AGP DSL: desugaring, resValue, sourceSets, androidResources, vectorDrawables, density splits, packaging, signing v1-v4, bundle, flatDir, fileTree, files, variant scopes" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    const src =
+        \\plugins {
+        \\    id("com.android.application")
+        \\}
+        \\repositories {
+        \\    flatDir { dirs("libs", "aars") }
+        \\}
+        \\android {
+        \\    compileOptions {
+        \\        sourceCompatibility = JavaVersion.VERSION_17
+        \\        isCoreLibraryDesugaringEnabled = true
+        \\    }
+        \\    defaultConfig {
+        \\        resValue("string", "app_label", "EldragApp")
+        \\        consumerProguardFiles("consumer-rules.pro", "extra.pro")
+        \\        resourceConfigurations += listOf("en", "hi")
+        \\        vectorDrawables {
+        \\            useSupportLibrary = true
+        \\            generatedDensities("hdpi", "xhdpi")
+        \\        }
+        \\    }
+        \\    sourceSets {
+        \\        named("main") {
+        \\            java.srcDirs("src/extra/java")
+        \\            res.srcDirs += "src/extra/res"
+        \\            manifest.srcFile("src/extra/AndroidManifest.xml")
+        \\        }
+        \\    }
+        \\    androidResources {
+        \\        noCompress += listOf("tflite", "onnx")
+        \\        additionalParameters += "--warn-manifest-validation"
+        \\        cruncherEnabled = false
+        \\        generateLocaleConfig = true
+        \\    }
+        \\    splits {
+        \\        density {
+        \\            enable = true
+        \\            reset()
+        \\            include("xhdpi", "xxhdpi")
+        \\            universalApk = true
+        \\        }
+        \\    }
+        \\    packaging {
+        \\        resources {
+        \\            merges += "META-INF/INDEX.LIST"
+        \\            pickFirsts += "META-INF/custom.txt"
+        \\        }
+        \\        jniLibs {
+        \\            doNotStrip += "**/libkeep.so"
+        \\            useLegacyPackaging = true
+        \\        }
+        \\        dex {
+        \\            useLegacyPackaging = false
+        \\        }
+        \\    }
+        \\    signingConfigs {
+        \\        create("release") {
+        \\            storeFile = file("rel.jks")
+        \\            enableV1Signing = false
+        \\            enableV2Signing = true
+        \\            enableV3Signing = true
+        \\            enableV4Signing = false
+        \\        }
+        \\    }
+        \\    bundle {
+        \\        language { enableSplit = false }
+        \\        density { enableSplit = true }
+        \\        abi { enableSplit = true }
+        \\        storeArchive { enable = true }
+        \\    }
+        \\}
+        \\dependencies {
+        \\    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.2")
+        \\    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar", "*.aar"), "exclude" to listOf("ignore.jar"))))
+        \\    implementation(files("vendor/a.jar", "vendor/b.aar"))
+        \\    freeDebugKsp("com.google.dagger:hilt-compiler:2.52")
+        \\}
+    ;
+    const parsed = try parseBuildScript(a, src, "app/build.gradle.kts", &diags);
+    const ad = parsed.project_patch.android;
+    try testing.expect(ad.core_library_desugaring_enabled);
+    try testing.expectEqual(@as(usize, 1), ad.res_values.len);
+    try testing.expectEqualStrings("app_label", ad.res_values[0].name);
+    try testing.expectEqual(@as(usize, 2), ad.consumer_proguard_files.len);
+    try testing.expectEqual(@as(usize, 2), ad.android_resources.locale_filters.len);
+    try testing.expect(ad.vector_drawables.use_support_library);
+    try testing.expectEqual(@as(usize, 2), ad.vector_drawables.generated_densities.len);
+    try testing.expectEqual(@as(usize, 1), ad.source_sets.len);
+    try testing.expectEqualStrings("src/extra/java", ad.source_sets[0].java_dirs[0]);
+    try testing.expectEqualStrings("src/extra/res", ad.source_sets[0].res_dirs[0]);
+    try testing.expectEqualStrings("src/extra/AndroidManifest.xml", ad.source_sets[0].manifest_file.?);
+    try testing.expectEqual(@as(usize, 2), ad.android_resources.no_compress.len);
+    try testing.expectEqual(@as(usize, 1), ad.android_resources.additional_parameters.len);
+    try testing.expectEqual(false, ad.android_resources.cruncher_enabled.?);
+    try testing.expect(ad.android_resources.generate_locale_config);
+    try testing.expect(ad.density_splits != null);
+    try testing.expect(ad.density_splits.?.universal);
+    try testing.expectEqual(@as(usize, 2), ad.density_splits.?.densities.len);
+    try testing.expectEqualStrings("META-INF/INDEX.LIST", ad.packaging.merges[0]);
+    try testing.expectEqualStrings("META-INF/custom.txt", ad.packaging.pick_firsts[0]);
+    try testing.expectEqualStrings("**/libkeep.so", ad.packaging.do_not_strip[0]);
+    try testing.expectEqual(true, ad.packaging.jni_use_legacy_packaging.?);
+    try testing.expectEqual(false, ad.packaging.dex_use_legacy_packaging.?);
+    try testing.expectEqual(false, ad.signing_configs[0].enable_v1.?);
+    try testing.expectEqual(true, ad.signing_configs[0].enable_v2.?);
+    try testing.expectEqual(true, ad.signing_configs[0].enable_v3.?);
+    try testing.expectEqual(false, ad.signing_configs[0].enable_v4.?);
+    try testing.expectEqual(false, ad.bundle.language_split.?);
+    try testing.expectEqual(true, ad.bundle.density_split.?);
+    try testing.expectEqual(true, ad.bundle.abi_split.?);
+    try testing.expectEqual(true, ad.bundle.store_archive.?);
+    try testing.expectEqual(@as(usize, 2), parsed.project_patch.repositories.items.len);
+    try testing.expectEqual(model.RepoKind.flat_dir, parsed.project_patch.repositories.items[0].kind);
+    const deps = parsed.project_patch.dependencies.items;
+    try testing.expectEqual(@as(usize, 5), deps.len);
+    try testing.expectEqual(model.DepScope.core_library_desugaring, deps[0].scope);
+    try testing.expect(deps[1].target == .local_file_tree);
+    try testing.expectEqualStrings("libs", deps[1].target.local_file_tree.dir);
+    try testing.expectEqual(@as(usize, 2), deps[1].target.local_file_tree.includes.len);
+    try testing.expectEqualStrings("ignore.jar", deps[1].target.local_file_tree.excludes[0]);
+    try testing.expect(deps[2].target == .local_file);
+    try testing.expectEqualStrings("vendor/a.jar", deps[2].target.local_file);
+    try testing.expectEqualStrings("vendor/b.aar", deps[3].target.local_file);
+    try testing.expectEqual(model.DepScope.ksp, deps[4].scope);
+    try testing.expectEqualStrings("freeDebug", deps[4].variant.?);
+}
+
+test "Wave 2 DSL: android.publishing, dynamicFeatures, assetPacks, assetPack, targetProjectPath, testFixtures" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+    const src =
+        \\plugins { id("com.android.library") }
+        \\android {
+        \\    dynamicFeatures += setOf(":feat_maps")
+        \\    assetPacks += setOf(":pack_audio")
+        \\    targetProjectPath = ":app"
+        \\    testFixtures { enable = true }
+        \\    publishing {
+        \\        singleVariant("release") {
+        \\            withSourcesJar()
+        \\            withJavadocJar()
+        \\        }
+        \\    }
+        \\}
+        \\assetPack {
+        \\    packName = "pack_audio"
+        \\    dynamicDelivery { deliveryType = "on-demand" }
+        \\}
+        \\dependencies {
+        \\    testImplementation(testFixtures(project(":lib")))
+        \\}
+    ;
+    const parsed = try parseBuildScript(a, src, "lib/build.gradle.kts", &diags);
+    const ad = parsed.project_patch.android;
+    try testing.expectEqualStrings(":feat_maps", ad.dynamic_features[0]);
+    try testing.expectEqualStrings(":pack_audio", ad.asset_packs[0]);
+    try testing.expectEqualStrings(":app", ad.target_project_path.?);
+    try testing.expect(ad.test_fixtures_enabled);
+    try testing.expectEqualStrings("release", ad.publishing.single_variant.?);
+    try testing.expect(ad.publishing.with_sources_jar and ad.publishing.with_javadoc_jar);
+    try testing.expectEqualStrings("pack_audio", ad.asset_pack_name.?);
+    try testing.expectEqualStrings("on-demand", ad.asset_pack_delivery);
+    try testing.expectEqual(@as(usize, 1), parsed.project_patch.dependencies.items.len);
+    try testing.expect(parsed.project_patch.dependencies.items[0].is_test_fixtures);
+    try testing.expectEqualStrings(":lib", parsed.project_patch.dependencies.items[0].target.project);
+}
+
+test "parseBuildScript handles Wave 3 NDK, prefabPublishing, Kotlin/Compose, JavaCompile, KMP, secrets, protobuf, and react DSL" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+
+    const src =
+        \\plugins {
+        \\    id("com.android.library")
+        \\    id("org.jetbrains.kotlin.multiplatform")
+        \\}
+        \\android {
+        \\    buildFeatures { prefabPublishing = true }
+        \\    prefab {
+        \\        core {
+        \\            headers = "src/main/cpp/include"
+        \\            libraryName = "libcore"
+        \\        }
+        \\    }
+        \\    externalNativeBuild {
+        \\        cmake {
+        \\            path = file("src/main/cpp/CMakeLists.txt")
+        \\            version = "3.22.1"
+        \\            cFlags += "-O2"
+        \\            cppFlags += "-std=c++20"
+        \\            targets += "core"
+        \\            arguments += "-DANDROID_STL=c++_shared"
+        \\        }
+        \\        ndkBuild {
+        \\            path = file("src/main/jni/Android.mk")
+        \\        }
+        \\    }
+        \\}
+        \\kotlin {
+        \\    explicitApi()
+        \\    jvm()
+        \\    androidTarget()
+        \\    sourceSets {
+        \\        commonMain {
+        \\            dependencies {
+        \\                implementation("org.example:common:1.0.0")
+        \\            }
+        \\        }
+        \\        commonTest {
+        \\            dependencies {
+        \\                implementation("org.example:test-kit:1.0.0")
+        \\            }
+        \\        }
+        \\    }
+        \\    compilerOptions {
+        \\        languageVersion.set(KotlinVersion.KOTLIN_2_0)
+        \\        apiVersion.set(KotlinVersion.KOTLIN_1_9)
+        \\        allWarningsAsErrors.set(true)
+        \\        freeCompilerArgs.add("-Xcontext-receivers")
+        \\        optIn.add("kotlin.RequiresOptIn")
+        \\    }
+        \\}
+        \\composeCompiler {
+        \\    stabilityConfigurationFile = "compose_compiler_config.conf"
+        \\    metricsDestination = "build/compose_metrics"
+        \\    reportsDestination = "build/compose_reports"
+        \\}
+        \\tasks.withType<JavaCompile> {
+        \\    options.compilerArgs += listOf("-Xlint:deprecation")
+        \\}
+        \\secrets {
+        \\    propertiesFileName = "secrets.properties"
+        \\    defaultPropertiesFileName = "secrets.defaults.properties"
+        \\    ignoreList.add("sdk.*")
+        \\}
+        \\protobuf {
+        \\    protoc { artifact = "com.google.protobuf:protoc:3.25.3" }
+        \\    generateProtoTasks {
+        \\        all().forEach {
+        \\            builtins {
+        \\                java { option("lite") }
+        \\                kotlin { option("lite") }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\react {
+        \\    entryFile = "index.custom.js"
+        \\    bundleAssetName = "custom.bundle"
+        \\    hermesEnabled = false
+        \\    extraPackagerArgs = listOf("--max-workers", "2")
+        \\    hermesFlags = listOf("-O")
+        \\}
+    ;
+    const parsed = try parseBuildScript(a, src, "lib/build.gradle.kts", &diags);
+    const ad = parsed.project_patch.android;
+    const kt = parsed.project_patch.kotlin;
+    try testing.expect(ad.prefab_publishing_enabled);
+    try testing.expectEqual(@as(usize, 1), ad.prefab_modules.len);
+    try testing.expectEqualStrings("core", ad.prefab_modules[0].name);
+    try testing.expectEqualStrings("libcore", ad.prefab_modules[0].library_name.?);
+    try testing.expectEqualStrings("3.22.1", ad.cmake_version.?);
+    try testing.expectEqualStrings("-O2", ad.cmake_flags.c_flags[0]);
+    try testing.expectEqualStrings("-std=c++20", ad.cmake_flags.cpp_flags[0]);
+    try testing.expectEqualStrings("core", ad.cmake_flags.targets[0]);
+    try testing.expectEqualStrings("-DANDROID_STL=c++_shared", ad.cmake_flags.arguments[0]);
+    try testing.expectEqualStrings("src/main/jni/Android.mk", ad.ndk_build_path.?);
+    try testing.expect(kt.is_multiplatform);
+    try testing.expectEqualStrings("strict", kt.explicit_api_mode.?);
+    try testing.expectEqualStrings("2.0", kt.language_version.?);
+    try testing.expectEqualStrings("1.9", kt.api_version.?);
+    try testing.expect(kt.all_warnings_as_errors);
+    try testing.expectEqualStrings("-Xcontext-receivers", kt.free_compiler_args[0]);
+    try testing.expectEqualStrings("kotlin.RequiresOptIn", kt.opt_in[0]);
+    try testing.expectEqualStrings("compose_compiler_config.conf", kt.compose_stability_config_files[0]);
+    try testing.expectEqualStrings("build/compose_metrics", kt.compose_metrics_dir.?);
+    try testing.expectEqualStrings("build/compose_reports", kt.compose_reports_dir.?);
+    try testing.expectEqualStrings("-Xlint:deprecation", parsed.project_patch.java.compiler_args[0]);
+    try testing.expectEqualStrings("secrets.properties", ad.secrets_props_file.?);
+    try testing.expectEqualStrings("secrets.defaults.properties", ad.secrets_default_file.?);
+    try testing.expectEqualStrings("sdk.*", ad.secrets_ignore_list[0]);
+    try testing.expectEqualStrings("com.google.protobuf:protoc:3.25.3", ad.protobuf_protoc_artifact.?);
+    try testing.expect(ad.protobuf_lite);
+    try testing.expect(ad.protobuf_kotlin);
+    try testing.expectEqualStrings("index.custom.js", ad.react.entry_file.?);
+    try testing.expectEqualStrings("custom.bundle", ad.react.bundle_asset_name.?);
+    try testing.expect(!ad.react.hermes_enabled.?);
+    try testing.expectEqual(@as(usize, 2), ad.react.extra_packager_args.len);
+    try testing.expectEqual(@as(usize, 2), parsed.project_patch.dependencies.items.len);
+    try testing.expectEqual(model.DepScope.implementation, parsed.project_patch.dependencies.items[0].scope);
+    try testing.expectEqual(model.DepScope.test_implementation, parsed.project_patch.dependencies.items[1].scope);
+}
+
+test "parseSettings and parseBuildScript handle Wave 4 versionCatalogs, ivy, content filters, resolutionStrategy, buildTypes.all, and custom task types" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+
+    const set_src =
+        \\rootProject.name = "w4"
+        \\dependencyResolutionManagement {
+        \\    versionCatalogs {
+        \\        create("testLibs") {
+        \\            from(files("gradle/testLibs.versions.toml"))
+        \\        }
+        \\    }
+        \\}
+    ;
+    const sm = try parseSettings(a, set_src, "settings.gradle.kts", &diags);
+    try testing.expectEqual(@as(usize, 1), sm.version_catalogs.items.len);
+    try testing.expectEqualStrings("testLibs", sm.version_catalogs.items[0].key);
+
+    const cat_src =
+        \\[libraries]
+        \\junit = "junit:junit:4.13.2"
+        \\ok = "com.squareup.okhttp3:okhttp:4.12.0"
+        \\[bundles]
+        \\core = ["junit", "ok"]
+    ;
+    const cat = try version_catalog.parse(a, cat_src);
+    var catalogs = std.StringHashMap(*const version_catalog.VersionCatalog).init(a);
+    try catalogs.put("testLibs", &cat);
+
+    const bld_src =
+        \\repositories {
+        \\    mavenCentral {
+        \\        content { includeGroup("com.acme") }
+        \\        mavenContent { releasesOnly() }
+        \\    }
+        \\    ivy {
+        \\        url = uri("https://ivy.example.com")
+        \\        patternLayout { artifact("[organisation]/[module]/[revision]/[artifact].[ext]") }
+        \\    }
+        \\}
+        \\configurations.all {
+        \\    resolutionStrategy {
+        \\        force("com.acme:core:1.2.3")
+        \\        failOnVersionConflict()
+        \\        dependencySubstitution {
+        \\            substitute(module("com.acme:old")).using(project(":new"))
+        \\        }
+        \\        eachDependency {
+        \\            if (requested.group == "org.old") { useVersion("2.0.0") }
+        \\        }
+        \\    }
+        \\}
+        \\android {
+        \\    buildTypes {
+        \\        all { resValue("string", "env_flag", "1") }
+        \\    }
+        \\}
+        \\dependencies {
+        \\    implementation(testLibs.bundles.core)
+        \\}
+        \\tasks.register<Zip>("pack") {
+        \\    from("src")
+        \\    into("build/out")
+        \\    archiveFileName = "out.zip"
+        \\}
+        \\tasks.register<Delete>("wipe") {
+        \\    delete("build/tmp")
+        \\}
+        \\tasks.register<WriteProperties>("genProps") {
+        \\    property("k", "v")
+        \\    outputFile = "build/info.properties"
+        \\}
+    ;
+    const parsed = try parseBuildScriptWithCatalogs(a, bld_src, "build.gradle.kts", null, &catalogs, null, &diags);
+    try testing.expectEqual(@as(usize, 2), parsed.project_patch.repositories.items.len);
+    try testing.expectEqualStrings("com.acme", parsed.project_patch.repositories.items[0].content.?.include_groups[0]);
+    try testing.expect(parsed.project_patch.repositories.items[0].content.?.releases_only);
+    try testing.expectEqual(model.RepoKind.ivy, parsed.project_patch.repositories.items[1].kind);
+    try testing.expectEqualStrings("com.acme", parsed.project_patch.resolution_strategy.forced_versions[0].group);
+    try testing.expect(parsed.project_patch.resolution_strategy.fail_on_version_conflict);
+    try testing.expectEqualStrings(":new", parsed.project_patch.resolution_strategy.substitutions[0].to_project.?);
+    try testing.expectEqualStrings("2.0.0", parsed.project_patch.resolution_strategy.each_dep_rules[0].use_version.?);
+    try testing.expectEqual(@as(usize, 2), parsed.project_patch.dependencies.items.len);
+    try testing.expectEqual(@as(usize, 3), parsed.project_patch.custom_tasks.items.len);
+    try testing.expectEqual(@as(usize, 1), testOverlay(parsed.project_patch.android, "debug").res_values.len);
+    try testing.expectEqual(@as(usize, 1), testOverlay(parsed.project_patch.android, "release").res_values.len);
+}
+
+test "AGP 9 subprojects Action, CommonExtension, dotted android props, KotlinCompile optIn, and sqldelight" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cat = try version_catalog.parse(a,
+        \\[versions]
+        \\sqldelight = "2.4.1"
+        \\[libraries]
+        \\android-desugar = "com.android.tools:desugar_jdk_libs:2.1.5"
+        \\junit4 = "junit:junit:4.13.2"
+        \\[plugins]
+        \\sqldelight = { id = "app.cash.sqldelight", version.ref = "sqldelight" }
+        \\[bundles]
+        \\test = ["junit4"]
+    );
+    var diags = diagnostics.DiagnosticBag.init(testing.allocator);
+    defer diags.deinit();
+
+    const root_src =
+        \\plugins {
+        \\    alias(libs.plugins.sqldelight) apply false
+        \\}
+        \\subprojects {
+        \\    val setup = Action<Plugin<*>> {
+        \\        extensions.configure<CommonExtension> {
+        \\            compileSdk { version = release(37) { minorApiLevel = 2 } }
+        \\            defaultConfig.minSdk = 26
+        \\            compileOptions.sourceCompatibility = JavaVersion.VERSION_17
+        \\            compileOptions.isCoreLibraryDesugaringEnabled = true
+        \\            testOptions.unitTests.isIncludeAndroidResources = true
+        \\        }
+        \\        dependencies.add("coreLibraryDesugaring", rootProject.libs.android.desugar)
+        \\        dependencies.add("testImplementation", rootProject.libs.bundles.test)
+        \\    }
+        \\    plugins.withId("com.android.library", setup)
+        \\    plugins.withId("com.android.application", setup)
+        \\    tasks.withType<KotlinCompile>().configureEach {
+        \\        compilerOptions.optIn.addAll(
+        \\            "kotlinx.coroutines.ExperimentalCoroutinesApi",
+        \\            "kotlinx.serialization.ExperimentalSerializationApi",
+        \\        )
+        \\    }
+        \\    tasks.withType<Test>().configureEach {
+        \\        maxHeapSize = "2g"
+        \\        systemProperty("roborazzi.test.record", "true")
+        \\    }
+        \\}
+    ;
+    const root_parsed = try parseBuildScriptWithCatalogs(a, root_src, "build.gradle.kts", &cat, null, null, &diags);
+    try testing.expectEqualStrings("2.4.1", root_parsed.project_patch.android.sqldelight_version.?);
+    try testing.expectEqual(@as(usize, 2), root_parsed.subprojects_patch.plugin_patches.items.len);
+    const pp0 = root_parsed.subprojects_patch.plugin_patches.items[0];
+    try testing.expectEqualStrings("com.android.library", pp0.plugin_id);
+    try testing.expectEqualStrings("37.2", pp0.patch.android.compile_sdk.?);
+    try testing.expectEqualStrings("26", pp0.patch.android.min_sdk.?);
+    try testing.expect(pp0.patch.android.core_library_desugaring_enabled);
+    try testing.expect(pp0.patch.android.unit_tests_include_resources);
+    try testing.expectEqual(@as(usize, 2), pp0.patch.dependencies.items.len);
+    try testing.expectEqual(model.DepScope.core_library_desugaring, pp0.patch.dependencies.items[0].scope);
+    try testing.expectEqual(model.DepScope.test_implementation, pp0.patch.dependencies.items[1].scope);
+    try testing.expectEqual(@as(usize, 2), root_parsed.subprojects_patch.kotlin.opt_in.len);
+    try testing.expectEqualStrings("kotlinx.coroutines.ExperimentalCoroutinesApi", root_parsed.subprojects_patch.kotlin.opt_in[0]);
+    try testing.expectEqualStrings("-Xmx2g", root_parsed.subprojects_patch.java.test_jvm_args[0]);
+    try testing.expectEqualStrings("roborazzi.test.record", root_parsed.subprojects_patch.java.test_system_properties[0].key);
+    try testing.expectEqual(@as(usize, 0), root_parsed.compat_issues.items.len);
+
+    const mod_src =
+        \\plugins {
+        \\    alias(libs.plugins.sqldelight)
+        \\}
+        \\android {
+        \\    namespace = "app.nano.data"
+        \\    buildFeatures.compose = true
+        \\    defaultConfig.consumerProguardFiles("consumer-rules.pro")
+        \\    packaging.resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
+        \\}
+        \\sqldelight {
+        \\    databases {
+        \\        create("Database") {
+        \\            packageName = "app.nano.data.db"
+        \\            schemaOutputDirectory = file("src/main/sqldelight/databases")
+        \\        }
+        \\    }
+        \\}
+    ;
+    const mod_parsed = try parseBuildScriptWithCatalogs(a, mod_src, "data/build.gradle.kts", &cat, null, null, &diags);
+    try testing.expect(mod_parsed.project_patch.android.compose_enabled);
+    try testing.expectEqualStrings("consumer-rules.pro", mod_parsed.project_patch.android.consumer_proguard_files[0]);
+    try testing.expectEqual(@as(usize, 2), mod_parsed.project_patch.android.packaging_excludes.len);
+    try testing.expectEqual(@as(usize, 1), mod_parsed.project_patch.android.sqldelight_databases.len);
+    try testing.expectEqualStrings("Database", mod_parsed.project_patch.android.sqldelight_databases[0].name);
+    try testing.expectEqualStrings("app.nano.data.db", mod_parsed.project_patch.android.sqldelight_databases[0].package_name);
+    try testing.expectEqualStrings("src/main/sqldelight/databases", mod_parsed.project_patch.android.sqldelight_databases[0].schema_output_dir.?);
 }
