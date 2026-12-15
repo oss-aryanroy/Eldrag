@@ -19,6 +19,8 @@ pub const ModuleDep = struct {
     group: []const u8,
     artifact: []const u8,
     version: ?[]const u8 = null,
+    strict: bool = false,
+    rejects: []const []const u8 = &.{},
     is_platform: bool = false,
     excludes: []const model.Exclusion = &.{},
 };
@@ -203,6 +205,24 @@ fn parseDepsArray(a: Allocator, arr_val: ?std.json.Value) ![]const ModuleDep {
             if (extractVersionConstraint(vv)) |vs| try a.dupe(u8, vs) else null
         else
             null;
+        var is_strict = false;
+        var rejects: std.ArrayList([]const u8) = .empty;
+        if (obj.get("version")) |vv| {
+            if (vv == .object) {
+                if (getStr(vv.object, "strictly")) |s| {
+                    if (s.len > 0) is_strict = true;
+                }
+                if (vv.object.get("rejects")) |rv| {
+                    if (rv == .array) {
+                        for (rv.array.items) |it| {
+                            if (it == .string and it.string.len > 0) {
+                                try rejects.append(a, try a.dupe(u8, it.string));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         var is_plat = false;
         if (obj.get("attributes")) |av| {
@@ -234,6 +254,8 @@ fn parseDepsArray(a: Allocator, arr_val: ?std.json.Value) ![]const ModuleDep {
             .group = try a.dupe(u8, grp),
             .artifact = try a.dupe(u8, mod),
             .version = ver,
+            .strict = is_strict,
+            .rejects = rejects.items,
             .is_platform = is_plat,
             .excludes = excls.items,
         });

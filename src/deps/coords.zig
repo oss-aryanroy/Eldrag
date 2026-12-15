@@ -202,8 +202,42 @@ pub fn parseSimpleConcreteFromRange(spec: []const u8) ?[]const u8 {
     return std.mem.trim(u8, inner, " \t");
 }
 
+pub fn isDynamicVersion(spec: []const u8) bool {
+    const trimmed = std.mem.trim(u8, spec, " \t");
+    if (trimmed.len == 0) return false;
+    return trimmed[0] == '[' or
+        trimmed[0] == '(' or
+        std.mem.indexOfScalar(u8, trimmed, '+') != null or
+        std.mem.eql(u8, trimmed, "latest.release") or
+        std.mem.eql(u8, trimmed, "latest.integration");
+}
+
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isPrereleaseOrSnapshot(ver: []const u8) bool {
+    return containsIgnoreCase(ver, "-snapshot") or
+        containsIgnoreCase(ver, "-alpha") or
+        containsIgnoreCase(ver, "-beta") or
+        containsIgnoreCase(ver, "-rc") or
+        containsIgnoreCase(ver, "-m");
+}
+
 pub fn versionSatisfiesRange(ver: []const u8, range_spec: []const u8) bool {
     const trimmed = std.mem.trim(u8, range_spec, " \t");
+    if (std.mem.eql(u8, trimmed, "latest.integration")) return true;
+    if (std.mem.eql(u8, trimmed, "latest.release")) return !isPrereleaseOrSnapshot(ver);
+    if (std.mem.indexOfScalar(u8, trimmed, '+')) |pi| {
+        const prefix = trimmed[0..pi];
+        return std.mem.startsWith(u8, ver, prefix) and !isPrereleaseOrSnapshot(ver);
+    }
     if (trimmed.len < 2 or (trimmed[0] != '[' and trimmed[0] != '(')) {
         return std.mem.eql(u8, ver, trimmed);
     }
@@ -226,6 +260,17 @@ pub fn versionSatisfiesRange(ver: []const u8, range_spec: []const u8) bool {
     return std.mem.eql(u8, ver, std.mem.trim(u8, inner, " \t"));
 }
 
+pub fn pickBestVersionFromList(versions: []const []const u8, spec: []const u8) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    for (versions) |v| {
+        if (!versionSatisfiesRange(v, spec)) continue;
+        if (best == null or compareMavenVersion(v, best.?) == .gt) {
+            best = v;
+        }
+    }
+    return best;
+}
+
 test "compareMavenVersion handles qualifiers, numeric segments, and ranges" {
     const testing = std.testing;
     try testing.expectEqual(std.math.Order.lt, compareMavenVersion("1.0-alpha", "1.0-beta"));
@@ -239,4 +284,13 @@ test "compareMavenVersion handles qualifiers, numeric segments, and ranges" {
     try testing.expect(versionSatisfiesRange("1.5.0", "[1.0,2.0)"));
     try testing.expect(!versionSatisfiesRange("2.0", "[1.0,2.0)"));
     try testing.expectEqualStrings("2.11.0", parseSimpleConcreteFromRange("[2.11.0]").?);
+    try testing.expect(isDynamicVersion("1.+"));
+    try testing.expect(isDynamicVersion("latest.release"));
+    try testing.expect(!isDynamicVersion("1.2.3"));
+    const cand = [_][]const u8{ "1.0.0", "1.4.2", "1.5.0-SNAPSHOT", "1.5.0-alpha1", "2.0.0" };
+    try testing.expectEqualStrings("1.4.2", pickBestVersionFromList(&cand, "1.+").?);
+    try testing.expectEqualStrings("2.0.0", pickBestVersionFromList(&cand, "latest.release").?);
+    try testing.expectEqualStrings("1.5.0-SNAPSHOT", pickBestVersionFromList(&cand, "[1.0,2.0)").?);
+    const stable_cand = [_][]const u8{ "1.0.0", "1.4.2", "2.0.0" };
+    try testing.expectEqualStrings("1.4.2", pickBestVersionFromList(&stable_cand, "[1.0,2.0)").?);
 }

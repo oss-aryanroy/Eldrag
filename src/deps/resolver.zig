@@ -39,6 +39,10 @@ pub const ResolveOptions = struct {
     /// When set (e.g. "debug" or "release"), enables Android AAR + Gradle `.module`
     /// variant resolution and includes Google Maven as a default repository.
     android_build_type: ?[]const u8 = null,
+    resolution_strategy: model.ResolutionStrategy = .{},
+    /// Optional SHA-256 verification map from `gradle/verification-metadata.xml`
+    /// keyed by `<group>:<artifact>:<version>:<filename>`.
+    verification_hashes: ?*const std.StringHashMap([]const u8) = null,
     max_concurrency: usize = 24,
 };
 
@@ -79,6 +83,7 @@ const CandidateVersion = struct {
     order_idx: usize,
     exclusions: []const model.Exclusion,
     is_platform: bool = false,
+    is_enforced_platform: bool = false,
     expected_sha256: ?[]const u8 = null,
     skip_download: bool = false,
 };
@@ -88,6 +93,7 @@ const QueueNode = struct {
     depth: u32,
     exclusions: []const model.Exclusion,
     is_platform: bool = false,
+    is_enforced_platform: bool = false,
 };
 
 const DeferredDep = struct {
@@ -193,6 +199,8 @@ pub const Resolver = struct {
         var candidates_by_ga = std.StringHashMap(std.ArrayList(CandidateVersion)).init(a);
         var ga_order: std.ArrayList([]const u8) = .empty;
         var bom_constraints = std.StringHashMap([]const u8).init(a);
+        var enforced_versions = std.StringHashMap([]const u8).init(a);
+        var rejected_versions = std.StringHashMap(std.ArrayList([]const u8)).init(a);
         var mod_constraints = std.StringHashMap(ModConstraint).init(a);
         var mod_constraint_order: std.ArrayList([]const u8) = .empty;
         var applied_mod_constraints = std.StringHashMap(void).init(a);
@@ -200,11 +208,30 @@ pub const Resolver = struct {
         var dynamic_version_cache = std.StringHashMap([]const u8).init(a);
         var canon_parent = std.StringHashMap([]const u8).init(a);
 
+        // Seed enforced versions from resolutionStrategy.force(...)
+        for (self.options.resolution_strategy.forced_versions) |fv| {
+            if (fv.version.len > 0) {
+                const fga = try std.fmt.allocPrint(a, "{s}:{s}", .{ fv.group, fv.artifact });
+                try enforced_versions.put(fga, try a.dupe(u8, fv.version));
+            }
+        }
+
         var queue: std.ArrayList(QueueNode) = .empty;
         for ([2]bool{ true, false }) |want_plat| {
-            for (root_deps) |d| {
-                if (d.is_platform != want_plat) continue;
-                if (d.version.len == 0 or std.mem.eql(u8, d.version, "unspecified")) {
+            for (root_deps) |orig_d| {
+                if (orig_d.is_platform != want_plat) continue;
+                const d = try applyResolutionStrategy(a, self.options.resolution_strategy, orig_d);
+                const d_ga = try std.fmt.allocPrint(a, "{s}:{s}", .{ d.group, d.artifact });
+                if (d.rejected_versions.len > 0) {
+                    const rent = try rejected_versions.getOrPut(d_ga);
+                    if (!rent.found_existing) rent.value_ptr.* = .empty;
+                    for (d.rejected_versions) |rv| try rent.value_ptr.append(a, try a.dupe(u8, rv));
+                }
+                const effective_ver = if (d.strict_version) |sv| blk: {
+                    try enforced_versions.put(d_ga, try a.dupe(u8, sv));
+                    break :blk sv;
+                } else d.version;
+                if (effective_ver.len == 0 or std.mem.eql(u8, effective_ver, "unspecified")) {
                     try deferred_deps.append(a, .{
                         .group = try a.dupe(u8, d.group),
                         .artifact = try a.dupe(u8, d.artifact),
@@ -220,13 +247,14 @@ pub const Resolver = struct {
                     .coord = .{
                         .group = try a.dupe(u8, d.group),
                         .artifact = try a.dupe(u8, d.artifact),
-                        .version = try a.dupe(u8, d.version),
+                        .version = try a.dupe(u8, effective_ver),
                         .classifier = if (d.classifier) |c| try a.dupe(u8, c) else null,
                         .ext = try a.dupe(u8, d.ext),
                     },
                     .depth = 0,
                     .exclusions = d.exclusions,
                     .is_platform = d.is_platform,
+                    .is_enforced_platform = d.is_enforced_platform,
                 });
             }
         }
@@ -328,6 +356,11 @@ pub const Resolver = struct {
                         node.coord.version = rv;
                     }
                 }
+                if (node.coord.file_url_override == null and std.mem.endsWith(u8, node.coord.version, "-SNAPSHOT") and !self.options.offline) {
+                    if (try self.resolveSnapshotFilename(a, node.coord, effective_repos.items, &self.http_client)) |snap_file| {
+                        node.coord.file_url_override = snap_file;
+                    }
+                }
 
                 const full_k = try node.coord.fullKey(a);
                 if (visited.contains(full_k)) continue;
@@ -353,6 +386,7 @@ pub const Resolver = struct {
                         .depth = node.depth,
                         .exclusions = node.exclusions,
                         .is_platform = node.is_platform,
+                        .is_enforced_platform = node.is_enforced_platform,
                     });
                     continue;
                 }
@@ -364,6 +398,9 @@ pub const Resolver = struct {
                                 const dm_ga = try std.fmt.allocPrint(a, "{s}:{s}", .{ dm.group, dm.artifact });
                                 if (!bom_constraints.contains(dm_ga)) {
                                     try bom_constraints.put(dm_ga, try a.dupe(u8, dv));
+                                }
+                                if (node.is_enforced_platform and !enforced_versions.contains(dm_ga)) {
+                                    try enforced_versions.put(dm_ga, try a.dupe(u8, dv));
                                 }
                             }
                         }
@@ -423,6 +460,9 @@ pub const Resolver = struct {
                                 if ((node.is_platform or sv.is_platform) and !bom_constraints.contains(c_ga)) {
                                     try bom_constraints.put(c_ga, try a.dupe(u8, cv));
                                 }
+                                if (node.is_enforced_platform and !enforced_versions.contains(c_ga)) {
+                                    try enforced_versions.put(c_ga, try a.dupe(u8, cv));
+                                }
                             }
                         }
                     }
@@ -470,6 +510,18 @@ pub const Resolver = struct {
                 if (sel_variant) |sv| {
                     for (sv.dependencies) |dep| {
                         if (isExcluded(dep.group, dep.artifact, node.exclusions)) continue;
+                        if (dep.rejects.len > 0) {
+                            const rej_ga = try std.fmt.allocPrint(a, "{s}:{s}", .{ dep.group, dep.artifact });
+                            const rent = try rejected_versions.getOrPut(rej_ga);
+                            if (!rent.found_existing) rent.value_ptr.* = .empty;
+                            for (dep.rejects) |rv| try rent.value_ptr.append(a, try a.dupe(u8, rv));
+                        }
+                        if (dep.strict) {
+                            if (dep.version) |strict_v| {
+                                const s_ga = try std.fmt.allocPrint(a, "{s}:{s}", .{ dep.group, dep.artifact });
+                                if (!enforced_versions.contains(s_ga)) try enforced_versions.put(s_ga, try a.dupe(u8, strict_v));
+                            }
+                        }
 
                         var merged_excl: std.ArrayList(model.Exclusion) = .empty;
                         for (node.exclusions) |ex| try merged_excl.append(a, ex);
@@ -559,6 +611,45 @@ pub const Resolver = struct {
             }
         }
 
+        // Re-add rejects/strict handling exclusively for Gradle .module dependencies (first match)
+        // Ensure every enforced version for a GA already in the graph is present as a candidate
+        // (e.g. enforcedPlatform downgrading a transitive dependency to a version not yet fetched).
+        var e_it = enforced_versions.iterator();
+        while (e_it.next()) |kv| {
+            const ega = kv.key_ptr.*;
+            const ever = kv.value_ptr.*;
+            const list = candidates_by_ga.get(ega) orelse continue;
+            var have = false;
+            for (list.items) |cand| {
+                if (std.mem.eql(u8, cand.coord.version, ever)) {
+                    have = true;
+                    break;
+                }
+            }
+            if (!have) {
+                const colon = std.mem.indexOfScalar(u8, ega, ':') orelse continue;
+                const grp = ega[0..colon];
+                const art = ega[colon + 1 ..];
+                const ec: coords.Coord = .{ .group = grp, .artifact = art, .version = ever, .ext = list.items[0].coord.ext };
+                const fk = try ec.fullKey(a);
+                if (!visited.contains(fk)) {
+                    try visited.put(fk, {});
+                    const epom = try self.loadEffectivePom(a, ec, effective_repos.items, &pom_cache, 0);
+                    var cand_c = ec;
+                    if (std.mem.eql(u8, epom.packaging, "aar")) cand_c.ext = "aar";
+                    try candidates_by_ga.getPtr(ega).?.append(a, .{
+                        .coord = cand_c,
+                        .depth = list.items[0].depth,
+                        .order_idx = order_counter,
+                        .exclusions = list.items[0].exclusions,
+                        .is_platform = false,
+                        .skip_download = std.mem.eql(u8, epom.packaging, "pom"),
+                    });
+                    order_counter += 1;
+                }
+            }
+        }
+
         // Merge candidate versions across canonical (KMP / relocated) group:artifact keys
         var merged_by_canon = std.StringHashMap(std.ArrayList(CandidateVersion)).init(a);
         var canon_order: std.ArrayList([]const u8) = .empty;
@@ -582,8 +673,30 @@ pub const Resolver = struct {
         const is_android = self.options.android_build_type != null;
 
         for (canon_order.items) |cga| {
-            const list = merged_by_canon.get(cga).?.items;
-            if (list.len == 0) continue;
+            const raw_list = merged_by_canon.get(cga).?.items;
+            if (raw_list.len == 0) continue;
+
+            // Filter out rejected versions
+            var filtered_list: std.ArrayList(CandidateVersion) = .empty;
+            for (raw_list) |cand| {
+                const cand_ga = try cand.coord.groupArtifactKey(a);
+                if (isVersionRejected(&rejected_versions, cand_ga, cand.coord.version) or
+                    isVersionRejected(&rejected_versions, cga, cand.coord.version))
+                {
+                    continue;
+                }
+                try filtered_list.append(a, cand);
+            }
+            if (filtered_list.items.len == 0) return error.DependencyVersionRejected;
+            const list = filtered_list.items;
+
+            const enforced_ver: ?[]const u8 = enforced_versions.get(cga) orelse blk: {
+                for (list) |cand| {
+                    const cand_ga = try cand.coord.groupArtifactKey(a);
+                    if (enforced_versions.get(cand_ga)) |ev| break :blk ev;
+                }
+                break :blk null;
+            };
 
             var distinct_vers: std.ArrayList([]const u8) = .empty;
             var best = list[0];
@@ -597,6 +710,16 @@ pub const Resolver = struct {
                     }
                 }
                 if (!seen) try distinct_vers.append(a, cand.coord.version);
+
+                if (enforced_ver) |ev| {
+                    const cand_enf = std.mem.eql(u8, cand.coord.version, ev);
+                    const best_enf = std.mem.eql(u8, best.coord.version, ev);
+                    if (cand_enf and !best_enf) {
+                        best = cand;
+                        continue;
+                    }
+                    if (!cand_enf and best_enf) continue;
+                }
 
                 const replace = switch (self.options.strategy) {
                     .highest => blk: {
@@ -613,6 +736,9 @@ pub const Resolver = struct {
             }
 
             if (distinct_vers.items.len > 1) {
+                if (self.options.resolution_strategy.fail_on_version_conflict and enforced_ver == null) {
+                    return error.VersionConflict;
+                }
                 try conflicts.append(a, .{
                     .group_artifact = cga,
                     .requested_versions = distinct_vers.items,
@@ -950,6 +1076,29 @@ pub const Resolver = struct {
                         ctx.slots[idx].err = err;
                         continue;
                     };
+                    if (ctx.resolver.options.verification_hashes) |vm| {
+                        const fnm = cand.coord.file_url_override orelse std.fmt.allocPrint(ctx.resolver.gpa, "{s}-{s}.{s}", .{
+                            cand.coord.artifact, cand.coord.version, cand.coord.ext,
+                        }) catch null;
+                        defer if (cand.coord.file_url_override == null) {
+                            if (fnm) |f| ctx.resolver.gpa.free(f);
+                        };
+                        if (fnm) |f| {
+                            if (std.fmt.allocPrint(ctx.resolver.gpa, "{s}:{s}:{s}:{s}", .{
+                                cand.coord.group, cand.coord.artifact, cand.coord.version, f,
+                            }) catch null) |vkey| {
+                                defer ctx.resolver.gpa.free(vkey);
+                                if (vm.get(vkey)) |exp| {
+                                    if (!std.ascii.eqlIgnoreCase(exp, &res.sha256)) {
+                                        if (res.local_path) |lp| ctx.resolver.gpa.free(lp);
+                                        if (res.raw_bytes) |rb| ctx.resolver.gpa.free(rb);
+                                        ctx.slots[idx].err = error.DependencyVerificationFailed;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ctx.slots[idx] = .{
                         .sha256 = res.sha256,
                         .path = res.local_path orelse &.{},
@@ -1221,13 +1370,20 @@ pub const Resolver = struct {
                 for ([2]bool{ true, false }) |want_match| {
                     for (repos) |repo| {
                         if (!isHttpRepo(repo)) continue;
+                        if (!repoAllowsRel(repo, rel)) continue;
                         const matches_pref = (repo.kind == .google) == prefer_google;
                         if (matches_pref != want_match) continue;
 
-                        const url = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo.url, rel });
+                        const eff_rel = if (repo.kind == .ivy)
+                            (try formatIvyRelFromMavenRel(gpa, repo.ivy_pattern, rel)) orelse try gpa.dupe(u8, rel)
+                        else
+                            try gpa.dupe(u8, rel);
+                        defer gpa.free(eff_rel);
+                        const url = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo.url, eff_rel });
                         defer gpa.free(url);
                         if (try httpGetAllocWithClient(gpa, self.io, client, url)) |bytes| {
                             errdefer gpa.free(bytes);
+                            try self.verifyVerificationMetadata(rel, bytes);
                             try verifyArtifactSha(gpa, self.io, client, url, bytes, kind, expected_sha256, false);
                             if (self.build_metrics) |m| m.recordDownload(bytes.len);
                             try fs_util.writeFileAtomic(gpa, self.io, eph_path, bytes);
@@ -1331,13 +1487,20 @@ pub const Resolver = struct {
             for ([2]bool{ true, false }) |want_match| {
                 for (repos) |repo| {
                     if (!isHttpRepo(repo)) continue;
+                    if (!repoAllowsRel(repo, rel)) continue;
                     const matches_pref = (repo.kind == .google) == prefer_google;
                     if (matches_pref != want_match) continue;
 
-                    const url = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo.url, rel });
+                    const eff_rel = if (repo.kind == .ivy)
+                        (try formatIvyRelFromMavenRel(gpa, repo.ivy_pattern, rel)) orelse try gpa.dupe(u8, rel)
+                    else
+                        try gpa.dupe(u8, rel);
+                    defer gpa.free(eff_rel);
+                    const url = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo.url, eff_rel });
                     defer gpa.free(url);
                     if (try httpGetAllocWithClient(gpa, self.io, client, url)) |bytes| {
                         errdefer gpa.free(bytes);
+                        try self.verifyVerificationMetadata(rel, bytes);
                         try verifyArtifactSha(gpa, self.io, client, url, bytes, kind, expected_sha256, true);
                         if (self.build_metrics) |m| m.recordDownload(bytes.len);
                         const put_res = try cas_ptr.putBytes(bytes, kind);
@@ -1387,10 +1550,35 @@ pub const Resolver = struct {
         return error.ArtifactNotFound;
     }
 
+    fn verifyVerificationMetadata(self: *Resolver, rel: []const u8, bytes: []const u8) !void {
+        const vm = self.options.verification_hashes orelse return;
+        const parts = splitMavenRel(rel) orelse return;
+        var grp_buf: [256]u8 = undefined;
+        if (parts.group_slash.len > grp_buf.len) return;
+        @memcpy(grp_buf[0..parts.group_slash.len], parts.group_slash);
+        std.mem.replaceScalar(u8, grp_buf[0..parts.group_slash.len], '/', '.');
+        const key = try std.fmt.allocPrint(self.gpa, "{s}:{s}:{s}:{s}", .{
+            grp_buf[0..parts.group_slash.len], parts.artifact, parts.version, parts.filename,
+        });
+        defer self.gpa.free(key);
+        if (vm.get(key)) |expected_sha| {
+            const actual = hash.sha256Bytes(bytes);
+            if (!std.ascii.eqlIgnoreCase(expected_sha, &actual)) {
+                return error.DependencyVerificationFailed;
+            }
+        }
+    }
+
     fn tryLocalRepoFile(self: *Resolver, gpa: Allocator, repo: model.RepoSpec, rel: []const u8) !?[]u8 {
+        if (!repoAllowsRel(repo, rel)) return null;
+        const eff_rel = if (repo.kind == .ivy)
+            (try formatIvyRelFromMavenRel(gpa, repo.ivy_pattern, rel)) orelse try gpa.dupe(u8, rel)
+        else
+            try gpa.dupe(u8, rel);
+        defer gpa.free(eff_rel);
         if (repo.kind == .maven_local) {
             if (self.options.local_m2_dir) |m2| {
-                const local_p = try fs_util.path.join(gpa, &.{ m2, rel });
+                const local_p = try fs_util.path.join(gpa, &.{ m2, eff_rel });
                 if (fs_util.fileExists(self.io, local_p)) return local_p;
                 gpa.free(local_p);
             }
@@ -1401,10 +1589,39 @@ pub const Resolver = struct {
                 repo.url["file://".len..]
             else
                 repo.url;
-            const local_p = try fs_util.path.join(gpa, &.{ base_dir, rel });
+            const local_p = try fs_util.path.join(gpa, &.{ base_dir, eff_rel });
             if (fs_util.fileExists(self.io, local_p)) return local_p;
             gpa.free(local_p);
             return null;
+        }
+        return null;
+    }
+
+    fn resolveSnapshotFilename(
+        self: *Resolver,
+        a: Allocator,
+        coord: coords.Coord,
+        repos: []const model.RepoSpec,
+        client: *std.http.Client,
+    ) !?[]const u8 {
+        const group_slash = try a.dupe(u8, coord.group);
+        std.mem.replaceScalar(u8, group_slash, '.', '/');
+        const meta_rel = try std.fmt.allocPrint(a, "{s}/{s}/{s}/maven-metadata.xml", .{ group_slash, coord.artifact, coord.version });
+        for (repos) |repo| {
+            if (!repoAllowsCoord(repo, coord.group, coord.artifact, coord.version)) continue;
+            var xml_bytes: ?[]const u8 = null;
+            if (isHttpRepo(repo) and !self.options.offline) {
+                const url = try std.fmt.allocPrint(a, "{s}/{s}", .{ repo.url, meta_rel });
+                if (httpGetAllocWithClient(self.gpa, self.io, client, url) catch null) |raw| {
+                    defer self.gpa.free(raw);
+                    xml_bytes = try a.dupe(u8, raw);
+                }
+            }
+            if (xml_bytes) |xml| {
+                if (try parseSnapshotMetadata(a, xml, coord.artifact, coord.version, coord.ext, coord.classifier)) |fnm| {
+                    return fnm;
+                }
+            }
         }
         return null;
     }
@@ -1417,9 +1634,8 @@ pub const Resolver = struct {
         client: *std.http.Client,
     ) ![]const u8 {
         const meta_rel = try coord.metadataRelativePath(a);
-        const plus_idx = std.mem.indexOfScalar(u8, coord.version, '+');
-
         for (repos) |repo| {
+            if (!repoAllowsCoord(repo, coord.group, coord.artifact, coord.version)) continue;
             var xml_bytes: ?[]const u8 = null;
             if (std.mem.startsWith(u8, repo.url, "file://") or fs_util.path.isAbsolute(repo.url)) {
                 const base = if (std.mem.startsWith(u8, repo.url, "file://")) repo.url["file://".len..] else repo.url;
@@ -1434,32 +1650,20 @@ pub const Resolver = struct {
             }
 
             if (xml_bytes) |xml| {
-                if (std.mem.eql(u8, coord.version, "+")) {
+                const vers = try parseMavenMetadataVersions(a, xml);
+                if (std.mem.eql(u8, coord.version, "+") or std.mem.eql(u8, coord.version, "latest.release")) {
                     if (extractXmlTag(xml, "release")) |rel_v| {
                         return try a.dupe(u8, rel_v);
                     }
                 }
-                var best: ?[]const u8 = null;
-                var pos: usize = 0;
-                while (std.mem.indexOfPos(u8, xml, pos, "<version>")) |open_v| {
-                    const start = open_v + "<version>".len;
-                    const end_v = std.mem.indexOfPos(u8, xml, start, "</version>") orelse break;
-                    const v = std.mem.trim(u8, xml[start..end_v], " \t\r\n");
-                    const matches = if (plus_idx) |pi| blk: {
-                        const prefix = coord.version[0..pi];
-                        break :blk std.mem.startsWith(u8, v, prefix) and
-                            std.mem.indexOf(u8, v, "-alpha") == null and
-                            std.mem.indexOf(u8, v, "-SNAPSHOT") == null;
-                    } else coords.versionSatisfiesRange(v, coord.version);
-
-                    if (matches) {
-                        if (best == null or coords.compareMavenVersion(v, best.?) == .gt) {
-                            best = try a.dupe(u8, v);
-                        }
+                if (std.mem.eql(u8, coord.version, "latest.integration")) {
+                    if (extractXmlTag(xml, "latest")) |lat_v| {
+                        return try a.dupe(u8, lat_v);
                     }
-                    pos = end_v + "</version>".len;
                 }
-                if (best) |b| return b;
+                if (coords.pickBestVersionFromList(vers, coord.version)) |best| {
+                    return try a.dupe(u8, best);
+                }
             }
         }
         return coords.parseSimpleConcreteFromRange(coord.version) orelse coord.version;
@@ -1737,8 +1941,262 @@ fn pathExtension(rel: []const u8) []const u8 {
 }
 
 fn isDynamicVersion(ver: []const u8) bool {
-    if (ver.len == 0) return false;
-    return ver[0] == '[' or ver[0] == '(' or std.mem.indexOfScalar(u8, ver, '+') != null;
+    return coords.isDynamicVersion(ver);
+}
+
+const MavenRelParts = struct {
+    group_slash: []const u8,
+    artifact: []const u8,
+    version: []const u8,
+    filename: []const u8,
+};
+
+fn splitMavenRel(rel: []const u8) ?MavenRelParts {
+    const s3 = std.mem.lastIndexOfScalar(u8, rel, '/') orelse return null;
+    if (s3 == 0) return null;
+    const s2 = std.mem.lastIndexOfScalar(u8, rel[0..s3], '/') orelse return null;
+    if (s2 == 0) return null;
+    const s1 = std.mem.lastIndexOfScalar(u8, rel[0..s2], '/') orelse return null;
+    if (s1 == 0) return null;
+    return .{
+        .group_slash = rel[0..s1],
+        .artifact = rel[s1 + 1 .. s2],
+        .version = rel[s2 + 1 .. s3],
+        .filename = rel[s3 + 1 ..],
+    };
+}
+
+pub fn repoAllowsCoord(repo: model.RepoSpec, group: []const u8, artifact: []const u8, version: []const u8) bool {
+    const cf = repo.content orelse return true;
+    const is_snap = coords.containsIgnoreCase(version, "-snapshot");
+    if (cf.releases_only and is_snap) return false;
+    if (cf.snapshots_only and !is_snap) return false;
+    for (cf.exclude_groups) |eg| {
+        if (std.mem.eql(u8, eg, group)) return false;
+    }
+    var ga_buf: [256]u8 = undefined;
+    const ga = std.fmt.bufPrint(&ga_buf, "{s}:{s}", .{ group, artifact }) catch "";
+    for (cf.exclude_modules) |em| {
+        if (std.mem.eql(u8, em, ga)) return false;
+    }
+    if (cf.include_groups.len > 0 or cf.include_group_by_regex.len > 0 or cf.include_modules.len > 0) {
+        var matched = false;
+        for (cf.include_groups) |ig| {
+            if (std.mem.eql(u8, ig, group)) matched = true;
+        }
+        for (cf.include_group_by_regex) |pat| {
+            // Simple prefix/wildcard matching for Gradle group regexes like `com\.example.*`
+            var clean_buf: [128]u8 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < pat.len and n < clean_buf.len) : (i += 1) {
+                if (pat[i] == '\\' and i + 1 < pat.len) {
+                    i += 1;
+                    clean_buf[n] = pat[i];
+                    n += 1;
+                } else if (pat[i] == '.' and i + 1 < pat.len and pat[i + 1] == '*') {
+                    break;
+                } else if (pat[i] == '^' or pat[i] == '$') {
+                    continue;
+                } else {
+                    clean_buf[n] = pat[i];
+                    n += 1;
+                }
+            }
+            if (n > 0 and std.mem.startsWith(u8, group, clean_buf[0..n])) matched = true;
+        }
+        for (cf.include_modules) |im| {
+            if (std.mem.eql(u8, im, ga)) matched = true;
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
+fn repoAllowsRel(repo: model.RepoSpec, rel: []const u8) bool {
+    if (repo.content == null) return true;
+    const parts = splitMavenRel(rel) orelse return true;
+    var grp_buf: [256]u8 = undefined;
+    if (parts.group_slash.len > grp_buf.len) return true;
+    @memcpy(grp_buf[0..parts.group_slash.len], parts.group_slash);
+    std.mem.replaceScalar(u8, grp_buf[0..parts.group_slash.len], '/', '.');
+    return repoAllowsCoord(repo, grp_buf[0..parts.group_slash.len], parts.artifact, parts.version);
+}
+
+pub fn formatIvyRelFromMavenRel(gpa: Allocator, pattern_opt: ?[]const u8, rel: []const u8) !?[]u8 {
+    const parts = splitMavenRel(rel) orelse return null;
+    const dot = std.mem.lastIndexOfScalar(u8, parts.filename, '.') orelse return null;
+    const ext = parts.filename[dot + 1 ..];
+    var grp_buf: [256]u8 = undefined;
+    if (parts.group_slash.len > grp_buf.len) return null;
+    @memcpy(grp_buf[0..parts.group_slash.len], parts.group_slash);
+    std.mem.replaceScalar(u8, grp_buf[0..parts.group_slash.len], '/', '.');
+    const org = grp_buf[0..parts.group_slash.len];
+    const pat = pattern_opt orelse "[organisation]/[module]/[revision]/[artifact]-[revision].[ext]";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < pat.len) {
+        if (std.mem.startsWith(u8, pat[i..], "[organisation]")) {
+            try out.appendSlice(gpa, org);
+            i += "[organisation]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "[module]")) {
+            try out.appendSlice(gpa, parts.artifact);
+            i += "[module]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "[revision]")) {
+            try out.appendSlice(gpa, parts.version);
+            i += "[revision]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "[artifact]")) {
+            try out.appendSlice(gpa, parts.artifact);
+            i += "[artifact]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "[ext]")) {
+            try out.appendSlice(gpa, ext);
+            i += "[ext]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "[type]")) {
+            try out.appendSlice(gpa, ext);
+            i += "[type]".len;
+        } else if (std.mem.startsWith(u8, pat[i..], "(-[classifier])")) {
+            i += "(-[classifier])".len;
+        } else {
+            try out.append(gpa, pat[i]);
+            i += 1;
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+pub fn parseMavenMetadataVersions(a: Allocator, xml: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, xml, pos, "<version>")) |open_v| {
+        const start = open_v + "<version>".len;
+        const end_v = std.mem.indexOfPos(u8, xml, start, "</version>") orelse break;
+        const v = std.mem.trim(u8, xml[start..end_v], " \t\r\n");
+        if (v.len > 0) try out.append(a, try a.dupe(u8, v));
+        pos = end_v + "</version>".len;
+    }
+    return out.items;
+}
+
+pub fn parseSnapshotMetadata(
+    a: Allocator,
+    xml: []const u8,
+    artifact: []const u8,
+    version: []const u8,
+    ext: []const u8,
+    classifier: ?[]const u8,
+) !?[]const u8 {
+    // 1. Prefer matching <snapshotVersion> entry
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, xml, pos, "<snapshotVersion>")) |s| {
+        const end = std.mem.indexOfPos(u8, xml, s, "</snapshotVersion>") orelse break;
+        const block = xml[s..end];
+        pos = end + "</snapshotVersion>".len;
+        const b_ext = extractXmlTag(block, "extension") orelse "";
+        const b_cls = extractXmlTag(block, "classifier");
+        const b_val = extractXmlTag(block, "value") orelse continue;
+        if (!std.mem.eql(u8, b_ext, ext)) continue;
+        if (classifier == null and b_cls != null) continue;
+        if (classifier) |c| {
+            if (b_cls == null or !std.mem.eql(u8, b_cls.?, c)) continue;
+        }
+        if (classifier) |c| {
+            return try std.fmt.allocPrint(a, "{s}-{s}-{s}.{s}", .{ artifact, b_val, c, ext });
+        }
+        return try std.fmt.allocPrint(a, "{s}-{s}.{s}", .{ artifact, b_val, ext });
+    }
+    // 2. Fallback to <snapshot><timestamp> + <buildNumber>
+    if (extractXmlTag(xml, "timestamp")) |ts| {
+        if (extractXmlTag(xml, "buildNumber")) |bn| {
+            const base = std.mem.trimEnd(u8, version, "-SNAPSHOT");
+            const ver_base = if (base.len < version.len) version[0 .. version.len - "-SNAPSHOT".len] else version;
+            if (classifier) |c| {
+                return try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}-{s}.{s}", .{ artifact, ver_base, ts, bn, c, ext });
+            }
+            return try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.{s}", .{ artifact, ver_base, ts, bn, ext });
+        }
+    }
+    return null;
+}
+
+/// Parses `gradle/verification-metadata.xml` into `<group>:<artifact>:<version>:<filename>` -> sha256 hex.
+pub fn loadVerificationMetadata(a: Allocator, io: Io, root_dir: []const u8) !?std.StringHashMap([]const u8) {
+    const path = try fs_util.path.join(a, &.{ root_dir, "gradle", "verification-metadata.xml" });
+    if (!fs_util.fileExists(io, path)) return null;
+    const raw = fs_util.readFileAlloc(a, io, path, 8 * 1024 * 1024) catch return null;
+    return try parseVerificationMetadataXml(a, raw);
+}
+
+pub fn parseVerificationMetadataXml(a: Allocator, xml: []const u8) !std.StringHashMap([]const u8) {
+    var map = std.StringHashMap([]const u8).init(a);
+    var cur_g: []const u8 = "";
+    var cur_n: []const u8 = "";
+    var cur_v: []const u8 = "";
+    var cur_file: []const u8 = "";
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, xml, pos, '<')) |lt| {
+        const gt = std.mem.indexOfScalarPos(u8, xml, lt + 1, '>') orelse break;
+        const tag = xml[lt + 1 .. gt];
+        pos = gt + 1;
+        if (std.mem.startsWith(u8, tag, "component ")) {
+            cur_g = xmlAttrVal(tag, "group") orelse "";
+            cur_n = xmlAttrVal(tag, "name") orelse "";
+            cur_v = xmlAttrVal(tag, "version") orelse "";
+        } else if (std.mem.startsWith(u8, tag, "artifact ")) {
+            cur_file = xmlAttrVal(tag, "name") orelse "";
+        } else if (std.mem.startsWith(u8, tag, "sha256 ")) {
+            if (xmlAttrVal(tag, "value")) |sha| {
+                if (cur_g.len > 0 and cur_n.len > 0 and cur_v.len > 0 and cur_file.len > 0) {
+                    const key = try std.fmt.allocPrint(a, "{s}:{s}:{s}:{s}", .{ cur_g, cur_n, cur_v, cur_file });
+                    try map.put(key, try a.dupe(u8, sha));
+                }
+            }
+        }
+    }
+    return map;
+}
+
+fn xmlAttrVal(tag: []const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, tag, i, name)) |pos| {
+        const before_ok = pos == 0 or std.ascii.isWhitespace(tag[pos - 1]);
+        const after = pos + name.len;
+        if (before_ok and after < tag.len and tag[after] == '=') {
+            const q1 = std.mem.indexOfScalarPos(u8, tag, after + 1, '"') orelse return null;
+            const q2 = std.mem.indexOfScalarPos(u8, tag, q1 + 1, '"') orelse return null;
+            return tag[q1 + 1 .. q2];
+        }
+        i = after;
+    }
+    return null;
+}
+
+fn applyResolutionStrategy(a: Allocator, strat: model.ResolutionStrategy, d: model.ExternalDep) !model.ExternalDep {
+    var out = d;
+    const ga = try std.fmt.allocPrint(a, "{s}:{s}", .{ out.group, out.artifact });
+    for (strat.substitutions) |sub| {
+        if (std.mem.eql(u8, sub.from_ga, ga)) {
+            if (sub.to_external) |te| {
+                out.group = te.group;
+                out.artifact = te.artifact;
+                if (te.version.len > 0) out.version = te.version;
+            }
+        }
+    }
+    for (strat.each_dep_rules) |rule| {
+        const g_ok = if (rule.match_group) |mg| std.mem.eql(u8, mg, out.group) else true;
+        const n_ok = if (rule.match_name) |mn| std.mem.eql(u8, mn, out.artifact) else true;
+        if (!g_ok or !n_ok) continue;
+        if (rule.use_version) |uv| out.version = uv;
+        if (rule.use_target) |ut| {
+            if (model.parseCoordSpec(a, ut) catch null) |parsed| {
+                out.group = parsed.group;
+                out.artifact = parsed.artifact;
+                if (parsed.version.len > 0) out.version = parsed.version;
+            }
+        }
+    }
+    return out;
 }
 
 fn extractXmlTag(xml: []const u8, comptime tag: []const u8) ?[]const u8 {
@@ -1746,6 +2204,18 @@ fn extractXmlTag(xml: []const u8, comptime tag: []const u8) ?[]const u8 {
     const start = open + ("<" ++ tag ++ ">").len;
     const close = std.mem.indexOfPos(u8, xml, start, "</" ++ tag ++ ">") orelse return null;
     return std.mem.trim(u8, xml[start..close], " \t\r\n");
+}
+
+fn isVersionRejected(
+    rejected: *const std.StringHashMap(std.ArrayList([]const u8)),
+    ga: []const u8,
+    version: []const u8,
+) bool {
+    const list = rejected.get(ga) orelse return false;
+    for (list.items) |rv| {
+        if (std.mem.eql(u8, rv, version)) return true;
+    }
+    return false;
 }
 
 fn isExcluded(group: []const u8, artifact: []const u8, exclusions: []const model.Exclusion) bool {
@@ -2288,4 +2758,243 @@ test "Resolver ignores unexpanded non-HTTP repo URLs without InvalidFormat" {
     }, &repos);
     defer res.deinit();
     try testing.expectEqual(@as(usize, 1), res.artifacts.len);
+}
+
+test "Resolver honors enforcedPlatform, strictly, and reject constraints" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const repo_dir = try fs_util.path.join(gpa, &.{ base, "repo" });
+    defer gpa.free(repo_dir);
+    const eph_dir = try fs_util.path.join(gpa, &.{ base, "eph" });
+    defer gpa.free(eph_dir);
+
+    try writeMockArtifact(gpa, io, repo_dir, "org/ex", "target", "1.0",
+        \\<project><groupId>org.ex</groupId><artifactId>target</artifactId><version>1.0</version></project>
+    , "jar", "T1");
+    try writeMockArtifact(gpa, io, repo_dir, "org/ex", "target", "2.0",
+        \\<project><groupId>org.ex</groupId><artifactId>target</artifactId><version>2.0</version></project>
+    , "jar", "T2");
+    try writeMockArtifact(gpa, io, repo_dir, "org/ex", "app-lib", "1.0",
+        \\<project><groupId>org.ex</groupId><artifactId>app-lib</artifactId><version>1.0</version>
+        \\  <dependencies>
+        \\    <dependency><groupId>org.ex</groupId><artifactId>target</artifactId><version>2.0</version></dependency>
+        \\  </dependencies>
+        \\</project>
+    , "jar", "APP");
+    const bom_p = try std.fmt.allocPrint(gpa, "{s}/org/ex/ebom/1.0/ebom-1.0.pom", .{repo_dir});
+    defer gpa.free(bom_p);
+    try fs_util.writeFileAtomic(gpa, io, bom_p,
+        \\<project><groupId>org.ex</groupId><artifactId>ebom</artifactId><version>1.0</version>
+        \\  <packaging>pom</packaging>
+        \\  <dependencyManagement>
+        \\    <dependencies>
+        \\      <dependency><groupId>org.ex</groupId><artifactId>target</artifactId><version>1.0</version></dependency>
+        \\    </dependencies>
+        \\  </dependencyManagement>
+        \\</project>
+    );
+
+    const repo_url = try std.fmt.allocPrint(gpa, "file://{s}", .{repo_dir});
+    defer gpa.free(repo_url);
+    const repos = [_]model.RepoSpec{.{ .kind = .maven_url, .url = repo_url }};
+
+    // 1. enforcedPlatform downgrades transitive target:2.0 -> 1.0
+    {
+        var r = Resolver.init(gpa, io, null, .{ .ephemeral_dir = eph_dir });
+        defer r.deinit();
+        var res = try r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "ebom", .version = "1.0", .is_platform = true, .is_enforced_platform = true },
+            .{ .group = "org.ex", .artifact = "app-lib", .version = "1.0" },
+        }, &repos);
+        defer res.deinit();
+        var found: ?[]const u8 = null;
+        for (res.artifacts) |art| {
+            if (std.mem.eql(u8, art.coord.artifact, "target")) found = art.coord.version;
+        }
+        try testing.expectEqualStrings("1.0", found.?);
+    }
+
+    // 2. strictly pins target:1.0 over transitive 2.0
+    {
+        var r = Resolver.init(gpa, io, null, .{ .ephemeral_dir = eph_dir });
+        defer r.deinit();
+        var res = try r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "target", .version = "1.0", .strict_version = "1.0" },
+            .{ .group = "org.ex", .artifact = "app-lib", .version = "1.0" },
+        }, &repos);
+        defer res.deinit();
+        var found: ?[]const u8 = null;
+        for (res.artifacts) |art| {
+            if (std.mem.eql(u8, art.coord.artifact, "target")) found = art.coord.version;
+        }
+        try testing.expectEqualStrings("1.0", found.?);
+    }
+
+    // 3. reject removes 2.0 so 1.0 wins; rejecting all versions returns error.DependencyVersionRejected
+    {
+        var r = Resolver.init(gpa, io, null, .{ .ephemeral_dir = eph_dir });
+        defer r.deinit();
+        var res = try r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "target", .version = "1.0", .rejected_versions = &.{"2.0"} },
+            .{ .group = "org.ex", .artifact = "app-lib", .version = "1.0" },
+        }, &repos);
+        defer res.deinit();
+        var found: ?[]const u8 = null;
+        for (res.artifacts) |art| {
+            if (std.mem.eql(u8, art.coord.artifact, "target")) found = art.coord.version;
+        }
+        try testing.expectEqualStrings("1.0", found.?);
+
+        try testing.expectError(error.DependencyVersionRejected, r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "target", .version = "1.0", .rejected_versions = &.{"1.0"} },
+        }, &repos));
+    }
+}
+
+test "Wave 4 metadata, snapshot, repo content filter, Ivy pattern, verification metadata, and resolutionStrategy" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. maven-metadata.xml + SNAPSHOT parsing
+    const meta_xml =
+        \\<metadata>
+        \\  <versioning>
+        \\    <versions><version>1.0.0</version><version>1.2.0</version><version>2.0.0-SNAPSHOT</version></versions>
+        \\  </versioning>
+        \\</metadata>
+    ;
+    const vers = try parseMavenMetadataVersions(a, meta_xml);
+    try testing.expectEqual(@as(usize, 3), vers.len);
+    try testing.expectEqualStrings("1.2.0", coords.pickBestVersionFromList(vers, "1.+").?);
+
+    const snap_xml =
+        \\<metadata>
+        \\  <versioning>
+        \\    <snapshot><timestamp>20261201.102030</timestamp><buildNumber>7</buildNumber></snapshot>
+        \\    <snapshotVersions>
+        \\      <snapshotVersion><extension>jar</extension><value>2.0.0-20261201.102030-7</value></snapshotVersion>
+        \\    </snapshotVersions>
+        \\  </versioning>
+        \\</metadata>
+    ;
+    try testing.expectEqualStrings("demo-2.0.0-20261201.102030-7.jar", (try parseSnapshotMetadata(a, snap_xml, "demo", "2.0.0-SNAPSHOT", "jar", null)).?);
+    const snap_fallback =
+        \\<metadata><versioning><snapshot><timestamp>20261201.102030</timestamp><buildNumber>8</buildNumber></snapshot></versioning></metadata>
+    ;
+    try testing.expectEqualStrings("demo-2.0.0-20261201.102030-8.jar", (try parseSnapshotMetadata(a, snap_fallback, "demo", "2.0.0-SNAPSHOT", "jar", null)).?);
+
+    // 2. Repo content filters + Ivy layout
+    const filtered_repo: model.RepoSpec = .{
+        .kind = .maven_url,
+        .url = "https://example.com/maven",
+        .content = .{
+            .include_group_by_regex = &.{"com\\.acme.*"},
+            .exclude_modules = &.{"com.acme:banned"},
+            .releases_only = true,
+        },
+    };
+    try testing.expect(repoAllowsCoord(filtered_repo, "com.acme.lib", "ok", "1.0.0"));
+    try testing.expect(!repoAllowsCoord(filtered_repo, "com.acme.lib", "ok", "1.0.0-SNAPSHOT"));
+    try testing.expect(!repoAllowsCoord(filtered_repo, "com.acme", "banned", "1.0.0"));
+    try testing.expect(!repoAllowsCoord(filtered_repo, "org.other", "x", "1.0.0"));
+
+    const ivy_rel = (try formatIvyRelFromMavenRel(gpa, "[organisation]/[module]/[revision]/[artifact]-[revision].[type]", "com/acme/demo/1.2/demo-1.2.jar")).?;
+    defer gpa.free(ivy_rel);
+    try testing.expectEqualStrings("com.acme/demo/1.2/demo-1.2.jar", ivy_rel);
+
+    // 3. verification-metadata.xml + end-to-end verification + resolutionStrategy
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const repo_dir = try fs_util.path.join(a, &.{ base, "repo" });
+    const eph_dir = try fs_util.path.join(a, &.{ base, "eph" });
+    const repo_url = try std.fmt.allocPrint(a, "file://{s}", .{repo_dir});
+    const repos = [_]model.RepoSpec{.{ .kind = .maven_url, .url = repo_url }};
+
+    try writeMockArtifact(gpa, io, repo_dir, "org/ex", "lib", "1.0", "<project><groupId>org.ex</groupId><artifactId>lib</artifactId><version>1.0</version></project>", "jar", "JAR1");
+    try writeMockArtifact(gpa, io, repo_dir, "org/ex", "lib", "2.0", "<project><groupId>org.ex</groupId><artifactId>lib</artifactId><version>2.0</version></project>", "jar", "JAR2");
+    const good_sha = hash.sha256Bytes("JAR1");
+    const vm_xml = try std.fmt.allocPrint(a,
+        \\<verification-metadata>
+        \\  <components>
+        \\    <component group="org.ex" name="lib" version="1.0">
+        \\      <artifact name="lib-1.0.jar"><sha256 value="{s}"/></artifact>
+        \\    </component>
+        \\  </components>
+        \\</verification-metadata>
+    , .{good_sha});
+    var vm_map = try parseVerificationMetadataXml(a, vm_xml);
+    try testing.expectEqualStrings(&good_sha, vm_map.get("org.ex:lib:1.0:lib-1.0.jar").?);
+
+    {
+        var r = Resolver.init(gpa, io, null, .{ .ephemeral_dir = eph_dir, .verification_hashes = &vm_map });
+        defer r.deinit();
+        var res = try r.resolve(&.{.{ .group = "org.ex", .artifact = "lib", .version = "1.0" }}, &repos);
+        res.deinit();
+    }
+    const bad_sha: [64]u8 = @splat('0');
+    try vm_map.put("org.ex:lib:1.0:lib-1.0.jar", &bad_sha);
+    {
+        var r = Resolver.init(gpa, io, null, .{ .ephemeral_dir = eph_dir, .verification_hashes = &vm_map });
+        defer r.deinit();
+        try testing.expectError(error.DependencyVerificationFailed, r.resolve(&.{.{ .group = "org.ex", .artifact = "lib", .version = "1.0" }}, &repos));
+    }
+
+    // force, fail_on_version_conflict, substitutions, each_dep_rules
+    {
+        var r = Resolver.init(gpa, io, null, .{
+            .ephemeral_dir = eph_dir,
+            .resolution_strategy = .{ .fail_on_version_conflict = true },
+        });
+        defer r.deinit();
+        try testing.expectError(error.VersionConflict, r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "lib", .version = "1.0" },
+            .{ .group = "org.ex", .artifact = "lib", .version = "2.0" },
+        }, &repos));
+    }
+    {
+        var r = Resolver.init(gpa, io, null, .{
+            .ephemeral_dir = eph_dir,
+            .resolution_strategy = .{
+                .forced_versions = &.{.{ .group = "org.ex", .artifact = "lib", .version = "1.0" }},
+                .fail_on_version_conflict = true,
+            },
+        });
+        defer r.deinit();
+        var res = try r.resolve(&.{
+            .{ .group = "org.ex", .artifact = "lib", .version = "1.0" },
+            .{ .group = "org.ex", .artifact = "lib", .version = "2.0" },
+        }, &repos);
+        defer res.deinit();
+        try testing.expectEqualStrings("1.0", res.artifacts[0].coord.version);
+    }
+    {
+        var r = Resolver.init(gpa, io, null, .{
+            .ephemeral_dir = eph_dir,
+            .resolution_strategy = .{
+                .substitutions = &.{.{
+                    .from_ga = "org.ex:old",
+                    .to_external = .{ .group = "org.ex", .artifact = "lib", .version = "1.0" },
+                }},
+                .each_dep_rules = &.{.{ .match_group = "org.ex", .match_name = "lib", .use_version = "2.0" }},
+            },
+        });
+        defer r.deinit();
+        var res = try r.resolve(&.{.{ .group = "org.ex", .artifact = "old", .version = "0.1" }}, &repos);
+        defer res.deinit();
+        try testing.expectEqualStrings("lib", res.artifacts[0].coord.artifact);
+        try testing.expectEqualStrings("2.0", res.artifacts[0].coord.version);
+    }
 }
