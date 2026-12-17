@@ -19,6 +19,7 @@ pub const CompileJavaOptions = struct {
     generated_dir: ?[]const u8 = null,
     no_processing: bool = false,
     processor_args: []const model.KeyValPair = &.{},
+    compiler_args: []const []const u8 = &.{},
     cwd: []const u8,
 };
 
@@ -64,16 +65,26 @@ pub fn compileJava(
     }
 
     if (opts.classpath.len > 0) {
-        const cp = try std.mem.join(gpa, ":", opts.classpath);
+        var has_module_info = false;
+        for (opts.source_files) |sf| {
+            if (std.mem.eql(u8, fs_util.path.basename(sf), "module-info.java")) {
+                has_module_info = true;
+                break;
+            }
+        }
+        const cp = try std.mem.join(gpa, fs_util.classpath_sep, opts.classpath);
         defer gpa.free(cp);
-        try appendQuotedArg(&arg_buf, gpa, "-cp");
+        try appendQuotedArg(&arg_buf, gpa, if (has_module_info) "--module-path" else "-cp");
         try appendQuotedArg(&arg_buf, gpa, cp);
+    }
+    for (opts.compiler_args) |ca| {
+        try appendQuotedArg(&arg_buf, gpa, ca);
     }
 
     if (opts.no_processing) {
         try appendQuotedArg(&arg_buf, gpa, "-proc:none");
     } else if (opts.processor_path.len > 0) {
-        const pp = try std.mem.join(gpa, ":", opts.processor_path);
+        const pp = try std.mem.join(gpa, fs_util.classpath_sep, opts.processor_path);
         defer gpa.free(pp);
         try appendQuotedArg(&arg_buf, gpa, "-processorpath");
         try appendQuotedArg(&arg_buf, gpa, pp);
@@ -131,8 +142,14 @@ pub const RunTestsOptions = struct {
     environment: []const model.KeyValPair = &.{},
     /// `--tests` patterns; empty runs everything.
     filters: []const []const u8 = &.{},
-    /// Where the runner for single JUnit 4 methods is written.
+    include_tags: []const []const u8 = &.{},
+    exclude_tags: []const []const u8 = &.{},
+    jacoco_agent_jar: ?[]const u8 = null,
+    jacoco_destfile: ?[]const u8 = null,
+    /// Where the runner for single JUnit 4 methods / XML reports is written.
     work_dir: []const u8 = "",
+    /// When set, writes JUnit XML reports (`TEST-*.xml`) into this directory.
+    report_dir: ?[]const u8 = null,
 };
 
 /// `*` matches any run of characters.
@@ -169,24 +186,117 @@ fn select(a: Allocator, filters: []const []const u8, fqcn: []const u8, out: *std
 }
 
 const junit4_methods =
-    \\import org.junit.runner.JUnitCore;
-    \\import org.junit.runner.Request;
+    \\import java.io.*;
+    \\import java.util.*;
+    \\import org.junit.runner.*;
+    \\import org.junit.runner.notification.*;
     \\public class EldragRun {
+    \\    private static String esc(String s) {
+    \\        if (s == null) return "";
+    \\        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;");
+    \\    }
     \\    public static void main(String[] args) throws Exception {
+    \\        String reportDir = null;
+    \\        int start = 0;
+    \\        if (args.length >= 2 && "--report-dir".equals(args[0])) {
+    \\            reportDir = args[1];
+    \\            start = 2;
+    \\        }
     \\        boolean ok = true;
-    \\        for (String arg : args) {
+    \\        for (int i = start; i < args.length; i++) {
+    \\            String arg = args[i];
     \\            int at = arg.indexOf('#');
-    \\            Class<?> type = Class.forName(at < 0 ? arg : arg.substring(0, at));
-    \\            var result = new JUnitCore().run(at < 0 ? Request.aClass(type) : Request.method(type, arg.substring(at + 1)));
-    \\            for (var failure : result.getFailures()) System.out.println(failure + "\n" + failure.getTrace());
+    \\            String clsName = at < 0 ? arg : arg.substring(0, at);
+    \\            Class<?> type = Class.forName(clsName);
+    \\            final List<String[]> cases = new ArrayList<>();
+    \\            final Map<String, Failure> fails = new HashMap<>();
+    \\            final Map<String, Long> starts = new HashMap<>();
+    \\            JUnitCore core = new JUnitCore();
+    \\            core.addListener(new RunListener() {
+    \\                public void testStarted(Description d) { starts.put(d.getDisplayName(), System.nanoTime()); }
+    \\                public void testFailure(Failure f) { fails.put(f.getDescription().getDisplayName(), f); }
+    \\                public void testFinished(Description d) {
+    \\                    long s = starts.getOrDefault(d.getDisplayName(), System.nanoTime());
+    \\                    double sec = (System.nanoTime() - s) / 1e9;
+    \\                    Failure f = fails.get(d.getDisplayName());
+    \\                    cases.add(new String[] {
+    \\                        d.getClassName() != null ? d.getClassName() : clsName,
+    \\                        d.getMethodName() != null ? d.getMethodName() : d.getDisplayName(),
+    \\                        String.format(Locale.US, "%.4f", sec),
+    \\                        f == null ? null : (f.getMessage() != null ? f.getMessage() : f.getException().toString()),
+    \\                        f == null ? null : f.getTrace()
+    \\                    });
+    \\                }
+    \\            });
+    \\            Result result = core.run(at < 0 ? Request.aClass(type) : Request.method(type, arg.substring(at + 1)));
+    \\            for (Failure failure : result.getFailures()) System.out.println(failure + "\n" + failure.getTrace());
     \\            System.out.println(arg + ": " + result.getRunCount() + " run, " + result.getFailureCount() + " failed");
     \\            ok &= result.wasSuccessful();
+    \\            if (reportDir != null) {
+    \\                File dir = new File(reportDir);
+    \\                dir.mkdirs();
+    \\                try (PrintWriter w = new PrintWriter(new OutputStreamWriter(new FileOutputStream(new File(dir, "TEST-" + clsName + ".xml")), "UTF-8"))) {
+    \\                    double totalSec = result.getRunTime() / 1000.0;
+    \\                    w.printf(Locale.US, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"%s\" tests=\"%d\" failures=\"%d\" errors=\"0\" time=\"%.4f\">\n",
+    \\                        esc(clsName), result.getRunCount(), result.getFailureCount(), totalSec);
+    \\                    for (String[] c : cases) {
+    \\                        w.printf("  <testcase classname=\"%s\" name=\"%s\" time=\"%s\"", esc(c[0]), esc(c[1]), c[2]);
+    \\                        if (c[3] == null) {
+    \\                            w.println("/>");
+    \\                        } else {
+    \\                            w.printf(">\n    <failure message=\"%s\">%s</failure>\n  </testcase>\n", esc(c[3]), esc(c[4]));
+    \\                        }
+    \\                    }
+    \\                    w.println("</testsuite>");
+    \\                }
+    \\            }
     \\        }
     \\        System.exit(ok ? 0 : 1);
     \\    }
     \\}
     \\
 ;
+
+fn xmlEscape(a: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |c| switch (c) {
+        '&' => try out.appendSlice(a, "&amp;"),
+        '<' => try out.appendSlice(a, "&lt;"),
+        '>' => try out.appendSlice(a, "&gt;"),
+        '"' => try out.appendSlice(a, "&quot;"),
+        '\'' => try out.appendSlice(a, "&apos;"),
+        else => try out.append(a, c),
+    };
+    return out.items;
+}
+
+fn writeMainTestXml(a: Allocator, gpa: Allocator, io: Io, report_dir: []const u8, cls_name: []const u8, dur_ms: i64, passed: bool, output: []const u8) !void {
+    try fs_util.createDirPath(io, report_dir);
+    const sec = @as(f64, @floatFromInt(@max(0, dur_ms))) / 1000.0;
+    const esc_cls = try xmlEscape(a, cls_name);
+    const esc_out = try xmlEscape(a, output);
+    const xml = if (passed)
+        try std.fmt.allocPrint(a,
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<testsuite name="{s}" tests="1" failures="0" errors="0" time="{d:.4}">
+            \\  <testcase classname="{s}" name="main" time="{d:.4}"/>
+            \\</testsuite>
+            \\
+        , .{ esc_cls, sec, esc_cls, sec })
+    else
+        try std.fmt.allocPrint(a,
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<testsuite name="{s}" tests="1" failures="1" errors="0" time="{d:.4}">
+            \\  <testcase classname="{s}" name="main" time="{d:.4}">
+            \\    <failure message="main test failed">{s}</failure>
+            \\  </testcase>
+            \\</testsuite>
+            \\
+        , .{ esc_cls, sec, esc_cls, sec, esc_out });
+    const file_name = try std.fmt.allocPrint(a, "TEST-{s}.xml", .{cls_name});
+    const path = try fs_util.path.join(a, &.{ report_dir, file_name });
+    try fs_util.writeFileAtomic(gpa, io, path, xml);
+}
 
 test "--tests patterns pick classes and methods" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -263,16 +373,21 @@ pub fn runTests(
     }
 
     // `env K=V java -Dk=v <jvm args>`: what every runner below starts with.
+    const is_windows = @import("builtin").os.tag == .windows;
     var launch: std.ArrayList([]const u8) = .empty;
-    if (opts.environment.len > 0) {
+    if (!is_windows and opts.environment.len > 0) {
         try launch.append(a, "/usr/bin/env");
         for (opts.environment) |e| try launch.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ e.key, e.val }));
     }
     try launch.append(a, tc.java_path);
+    if (opts.jacoco_agent_jar) |ja| {
+        const dest = opts.jacoco_destfile orelse "jacoco.exec";
+        try launch.append(a, try std.fmt.allocPrint(a, "-javaagent:{s}=destfile={s}", .{ ja, dest }));
+    }
     for (opts.system_properties) |s| try launch.append(a, try std.fmt.allocPrint(a, "-D{s}={s}", .{ s.key, s.val }));
     try launch.appendSlice(a, opts.jvm_args);
 
-    const cp = try std.mem.join(gpa, ":", opts.classpath);
+    const cp = try std.mem.join(gpa, fs_util.classpath_sep, opts.classpath);
     defer gpa.free(cp);
 
     var has_junit5 = opts.runner == .junit5;
@@ -291,11 +406,24 @@ pub fn runTests(
         }
     }
 
+    if (opts.report_dir) |rd| {
+        try fs_util.createDirPath(io, rd);
+    }
+
     if (has_junit5) {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, launch.items);
         try argv.appendSlice(gpa, &.{ "-cp", cp, "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-banner" });
+        if (opts.report_dir) |rd| {
+            try argv.appendSlice(gpa, &.{ "--reports-dir", rd });
+        }
+        for (opts.include_tags) |t| {
+            try argv.appendSlice(gpa, &.{ "--include-tag", t });
+        }
+        for (opts.exclude_tags) |t| {
+            try argv.appendSlice(gpa, &.{ "--exclude-tag", t });
+        }
         for (picked.items) |name| {
             try argv.append(gpa, if (std.mem.indexOfScalar(u8, name, '#') != null) "--select-method" else "--select-class");
             try argv.append(gpa, name);
@@ -322,10 +450,13 @@ pub fn runTests(
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, launch.items);
-        if (one_method) {
-            const source = try fs_util.path.join(a, &.{ opts.work_dir, "EldragRun.java" });
+        if (one_method or opts.report_dir != null) {
+            const source = try fs_util.path.join(a, &.{ if (opts.work_dir.len > 0) opts.work_dir else opts.cwd, "EldragRun.java" });
             try fs_util.writeFile(io, source, junit4_methods);
             try argv.appendSlice(gpa, &.{ "-cp", cp, source });
+            if (opts.report_dir) |rd| {
+                try argv.appendSlice(gpa, &.{ "--report-dir", rd });
+            }
         } else {
             try argv.appendSlice(gpa, &.{ "-cp", cp, "org.junit.runner.JUnitCore" });
         }
@@ -346,6 +477,7 @@ pub fn runTests(
     var all_out: std.ArrayList(u8) = .empty;
     defer all_out.deinit(gpa);
     for (picked.items) |tc_name| {
+        const t0 = Io.Clock.awake.now(io);
         if (build_metrics) |m| m.recordProcessSpawn();
         const res = try std.process.run(gpa, io, .{
             .argv = try std.mem.concat(a, []const u8, &.{ launch.items, &.{ "-ea", "-cp", cp, tc_name } }),
@@ -355,8 +487,12 @@ pub fn runTests(
             gpa.free(res.stdout);
             gpa.free(res.stderr);
         }
+        const dur_ms = t0.untilNow(io, .awake).toMilliseconds();
         const combined = try joinOutput(gpa, res.stdout, res.stderr);
         defer gpa.free(combined);
+        if (opts.report_dir) |rd| {
+            try writeMainTestXml(a, gpa, io, rd, tc_name, dur_ms, res.term.success(), combined);
+        }
         if (combined.len > 0) {
             try all_out.appendSlice(gpa, combined);
             try all_out.append(gpa, '\n');
@@ -423,12 +559,79 @@ test "compileJava compiles Java source and executes main test class" {
     defer gpa.free(cres.output);
     try testing.expect(cres.success);
 
+    const report_dir = try fs_util.path.join(gpa, &.{ base, "test-results" });
+    defer gpa.free(report_dir);
     const tres = try runTests(gpa, io, &reg.java, .{
         .test_class_dirs = &.{out_dir},
         .classpath = &.{out_dir},
         .cwd = base,
+        .report_dir = report_dir,
     }, null);
     defer gpa.free(tres.output);
     try testing.expect(tres.success);
     try testing.expect(std.mem.indexOf(u8, tres.output, "JAVA_OK") != null);
+
+    const xml_path = try fs_util.path.join(gpa, &.{ report_dir, "TEST-HelloTest.xml" });
+    defer gpa.free(xml_path);
+    const xml = try fs_util.readFileAlloc(gpa, io, xml_path, 64 * 1024);
+    defer gpa.free(xml);
+    try testing.expect(std.mem.indexOf(u8, xml, "<testsuite name=\"HelloTest\" tests=\"1\" failures=\"0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, xml, "<testcase classname=\"HelloTest\" name=\"main\"") != null);
+
+    // Verify failure XML escaping
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try writeMainTestXml(arena.allocator(), gpa, io, report_dir, "FailTest", 12, false, "a < b & \"c\"");
+    const fail_xml_p = try fs_util.path.join(gpa, &.{ report_dir, "TEST-FailTest.xml" });
+    defer gpa.free(fail_xml_p);
+    const fail_xml = try fs_util.readFileAlloc(gpa, io, fail_xml_p, 64 * 1024);
+    defer gpa.free(fail_xml);
+    try testing.expect(std.mem.indexOf(u8, fail_xml, "failures=\"1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fail_xml, "a &lt; b &amp; &quot;c&quot;") != null);
+}
+
+test "compileJava detects module-info.java and forwards --module-path and compiler_args" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const mod_info = try fs_util.path.join(gpa, &.{ base, "src", "module-info.java" });
+    defer gpa.free(mod_info);
+    try fs_util.writeFileAtomic(gpa, io, mod_info, "module demo.mod { exports demo; }\n");
+
+    const src = try fs_util.path.join(gpa, &.{ base, "src", "demo", "Api.java" });
+    defer gpa.free(src);
+    try fs_util.writeFileAtomic(gpa, io, src, "package demo; public class Api { public static int one() { return 1; } }\n");
+
+    const out_dir = try fs_util.path.join(gpa, &.{ base, "classes" });
+    defer gpa.free(out_dir);
+    const argfile = try fs_util.path.join(gpa, &.{ base, "javac.args" });
+    defer gpa.free(argfile);
+    const dep_dir = try fs_util.path.join(gpa, &.{ base, "mods" });
+    defer gpa.free(dep_dir);
+    try fs_util.createDirPath(io, dep_dir);
+
+    var reg = try iface.ToolchainRegistry.discoverJava(gpa, io, null, null, null);
+    defer reg.deinit();
+
+    const cres = try compileJava(gpa, io, &reg.java, .{
+        .source_files = &.{ mod_info, src },
+        .output_dir = out_dir,
+        .argfile_path = argfile,
+        .classpath = &.{dep_dir},
+        .compiler_args = &.{"-Xlint:all"},
+        .cwd = base,
+    }, null);
+    defer gpa.free(cres.output);
+    try testing.expect(cres.success);
+
+    const args_text = try fs_util.readFileAlloc(gpa, io, argfile, 8192);
+    defer gpa.free(args_text);
+    try testing.expect(std.mem.indexOf(u8, args_text, "--module-path") != null);
+    try testing.expect(std.mem.indexOf(u8, args_text, "-Xlint:all") != null);
 }

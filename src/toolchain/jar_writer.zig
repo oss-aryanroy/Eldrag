@@ -14,6 +14,7 @@ pub const JarOptions = struct {
     main_class: ?[]const u8 = null,
     input_dirs: []const []const u8,
     output_jar_path: []const u8,
+    write_manifest: bool = true,
 };
 
 fn writeU16(buf: *std.ArrayList(u8), gpa: Allocator, v: u16) !void {
@@ -90,24 +91,26 @@ pub fn writeDeterministicJar(gpa: Allocator, io: Io, opts: JarOptions) !void {
         }
     }.lessThan);
 
-    // Build META-INF/MANIFEST.MF
-    var manifest_buf: std.ArrayList(u8) = .empty;
-    defer manifest_buf.deinit(gpa);
-    try manifest_buf.appendSlice(gpa, "Manifest-Version: 1.0\r\nCreated-By: Eldrag\r\n");
-    if (opts.main_class) |mc| {
-        try manifest_buf.appendSlice(gpa, "Main-Class: ");
-        try manifest_buf.appendSlice(gpa, mc);
-        try manifest_buf.appendSlice(gpa, "\r\n");
-    }
-    const manifest_data = try manifest_buf.toOwnedSlice(gpa);
-    const manifest_path = try gpa.dupe(u8, "META-INF/MANIFEST.MF");
+    if (opts.write_manifest) {
+        // Build META-INF/MANIFEST.MF
+        var manifest_buf: std.ArrayList(u8) = .empty;
+        defer manifest_buf.deinit(gpa);
+        try manifest_buf.appendSlice(gpa, "Manifest-Version: 1.0\r\nCreated-By: Eldrag\r\n");
+        if (opts.main_class) |mc| {
+            try manifest_buf.appendSlice(gpa, "Main-Class: ");
+            try manifest_buf.appendSlice(gpa, mc);
+            try manifest_buf.appendSlice(gpa, "\r\n");
+        }
+        const manifest_data = try manifest_buf.toOwnedSlice(gpa);
+        const manifest_path = try gpa.dupe(u8, "META-INF/MANIFEST.MF");
 
-    // Prepend manifest at index 0
-    try entries.insert(gpa, 0, .{
-        .archive_path = manifest_path,
-        .data = manifest_data,
-        .crc32 = std.hash.Crc32.hash(manifest_data),
-    });
+        // Prepend manifest at index 0
+        try entries.insert(gpa, 0, .{
+            .archive_path = manifest_path,
+            .data = manifest_data,
+            .crc32 = std.hash.Crc32.hash(manifest_data),
+        });
+    }
 
     try writeEntries(gpa, io, entries.items, opts.output_jar_path);
 }
