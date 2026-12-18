@@ -35,13 +35,452 @@ pub const ToolingModelContract = struct {
 pub const ToolingProjectIR = struct {
     path: []const u8,
     dir: []const u8,
+    name: []const u8 = "",
+    group: []const u8 = "",
+    version: []const u8 = "0.1.0",
+    java_release: ?u16 = null,
     plugins: []const []const u8,
+    project_deps: []const []const u8 = &.{},
     compile_classpath: []const []const u8,
     runtime_classpath: []const []const u8,
     test_compile_classpath: []const []const u8,
     test_runtime_classpath: []const []const u8,
     main_class: ?[]const u8 = null,
+    android_namespace: ?[]const u8 = null,
+    android_application_id: ?[]const u8 = null,
+    android_compile_sdk: ?[]const u8 = null,
+    android_min_sdk: ?[]const u8 = null,
+    android_target_sdk: ?[]const u8 = null,
 };
+
+pub const ParsedModel = struct {
+    parsed: std.json.Parsed(ToolingModelContract),
+
+    pub fn contract(self: *const ParsedModel) *const ToolingModelContract {
+        return &self.parsed.value;
+    }
+
+    pub fn deinit(self: *ParsedModel) void {
+        self.parsed.deinit();
+    }
+};
+
+const eldrag_model_init_script =
+    \\import groovy.json.JsonOutput
+    \\gradle.projectsEvaluated { g ->
+    \\    def outPath = g.rootProject.findProperty("eldragModelOut")?.toString()
+    \\    if (!outPath) return
+    \\    def outTask = g.rootProject.tasks.findByName("eldragExportModel") ?: g.rootProject.tasks.create("eldragExportModel")
+    \\    outTask.doLast {
+    \\        def projs = []
+    \\        g.allprojects.each { p ->
+    \\            def plugs = []
+    \\            ["java", "java-library", "application", "groovy", "maven-publish", "org.jetbrains.kotlin.jvm", "com.android.application", "com.android.library", "org.jetbrains.kotlin.android", "org.jetbrains.kotlin.plugin.compose", "com.google.devtools.ksp"].each { pid ->
+    \\                if (p.plugins.hasPlugin(pid)) plugs.add(pid)
+    \\            }
+    \\            Integer javaRel = null
+    \\            try {
+    \\                def tc = p.extensions.findByName("java")?.toolchain?.languageVersion?.orNull
+    \\                if (tc != null) javaRel = tc.asInt()
+    \\            } catch (ignored) {}
+    \\            if (javaRel == null) {
+    \\                try {
+    \\                    def sc = p.extensions.findByName("java")?.sourceCompatibility?.majorVersion
+    \\                    if (sc != null) javaRel = Integer.parseInt(sc.toString())
+    \\                } catch (ignored) {}
+    \\            }
+    \\            String mainCls = null
+    \\            try {
+    \\                mainCls = p.extensions.findByName("application")?.mainClass?.orNull?.toString()
+    \\            } catch (ignored) {}
+    \\            def jarFiles = { cfgName ->
+    \\                def cfg = p.configurations.findByName(cfgName)
+    \\                if (cfg == null) return []
+    \\                try {
+    \\                    return cfg.files.findAll { it.exists() && it.name.endsWith(".jar") }.collect { it.absolutePath }.sort()
+    \\                } catch (ignored) { return [] }
+    \\            }
+    \\            def projDeps = new LinkedHashSet<String>()
+    \\            ["implementation", "api", "compileOnly", "runtimeOnly", "testImplementation"].each { cfgName ->
+    \\                def cfg = p.configurations.findByName(cfgName)
+    \\                if (cfg != null) {
+    \\                    cfg.dependencies.each { d ->
+    \\                        if (d instanceof org.gradle.api.artifacts.ProjectDependency) {
+    \\                            projDeps.add(d.dependencyProject.path)
+    \\                        }
+    \\                    }
+    \\                }
+    \\            }
+    \\            String aNs = null; String aId = null; String aCSdk = null; String aMinSdk = null; String aTgtSdk = null
+    \\            try {
+    \\                def aExt = p.extensions.findByName("android")
+    \\                if (aExt != null) {
+    \\                    aNs = aExt.namespace?.toString()
+    \\                    aId = aExt.defaultConfig?.applicationId?.toString()
+    \\                    aCSdk = aExt.compileSdk?.toString() ?: aExt.compileSdkVersion?.toString()
+    \\                    aMinSdk = aExt.defaultConfig?.minSdk?.toString() ?: aExt.defaultConfig?.minSdkVersion?.apiLevel?.toString()
+    \\                    aTgtSdk = aExt.defaultConfig?.targetSdk?.toString() ?: aExt.defaultConfig?.targetSdkVersion?.apiLevel?.toString()
+    \\                }
+    \\            } catch (ignored) {}
+    \\            projs.add([
+    \\                path: p.path,
+    \\                dir: p.projectDir.absolutePath,
+    \\                name: p.name,
+    \\                group: p.group?.toString() ?: "",
+    \\                version: p.version?.toString() ?: "0.1.0",
+    \\                java_release: javaRel,
+    \\                plugins: plugs,
+    \\                project_deps: projDeps.toList().sort(),
+    \\                compile_classpath: jarFiles("compileClasspath"),
+    \\                runtime_classpath: jarFiles("runtimeClasspath"),
+    \\                test_compile_classpath: jarFiles("testCompileClasspath"),
+    \\                test_runtime_classpath: jarFiles("testRuntimeClasspath"),
+    \\                main_class: mainCls,
+    \\                android_namespace: aNs,
+    \\                android_application_id: aId,
+    \\                android_compile_sdk: aCSdk,
+    \\                android_min_sdk: aMinSdk,
+    \\                android_target_sdk: aTgtSdk
+    \\            ])
+    \\        }
+    \\        def model = [
+    \\            schema_version: 1,
+    \\            gradle_version: g.gradleVersion,
+    \\            root_name: g.rootProject.name,
+    \\            projects: projs
+    \\        ]
+    \\        def f = new File(outPath)
+    \\        f.parentFile?.mkdirs()
+    \\        f.text = JsonOutput.prettyPrint(JsonOutput.toJson(model))
+    \\    }
+    \\}
+    \\
+;
+
+pub fn computeModelCacheKey(
+    gpa: Allocator,
+    io: Io,
+    ws: *const model.WorkspaceConfig,
+    cli_props: []const model.KeyValPair,
+) ![64]u8 {
+    var h = hash.Hasher.init();
+    h.updateTag("eldrag:tooling-model:v1");
+    h.updateStr(ws.root_dir);
+
+    if (ws.settings_file) |sf| {
+        h.updateStr("settings");
+        if (hash.sha256FileWithSize(io, sf)) |hr| {
+            h.updateInt(u64, hr.size);
+            h.updateRaw(&hr.hex);
+        } else |_| h.updateTag("<missing>");
+    }
+
+    for (ws.projects.items) |proj| {
+        h.updateStr(proj.path);
+        h.updateStr(proj.dir);
+        if (proj.source_file) |sf| {
+            if (hash.sha256FileWithSize(io, sf)) |hr| {
+                h.updateInt(u64, hr.size);
+                h.updateRaw(&hr.hex);
+            } else |_| h.updateTag("<missing>");
+        }
+    }
+
+    for ([_][]const u8{
+        "gradle.properties",
+        "gradle/libs.versions.toml",
+        "gradle/wrapper/gradle-wrapper.properties",
+    }) |rel| {
+        const p = try fs_util.path.join(gpa, &.{ ws.root_dir, rel });
+        defer gpa.free(p);
+        h.updateStr(rel);
+        if (hash.sha256FileWithSize(io, p)) |hr| {
+            h.updateInt(u64, hr.size);
+            h.updateRaw(&hr.hex);
+        } else |_| h.updateTag("<missing>");
+    }
+
+    // Sort -P CLI properties so key ordering does not affect cache hits.
+    const sorted = try gpa.dupe(model.KeyValPair, cli_props);
+    defer gpa.free(sorted);
+    std.mem.sort(model.KeyValPair, sorted, {}, struct {
+        fn lt(_: void, x: model.KeyValPair, y: model.KeyValPair) bool {
+            return std.mem.order(u8, x.key, y.key) == .lt;
+        }
+    }.lt);
+    for (sorted) |kv| {
+        h.updateStr(kv.key);
+        h.updateStr(kv.val);
+    }
+
+    return h.finalHex();
+}
+
+fn modelCachePathAlloc(gpa: Allocator, cas_root: []const u8, key: *const [64]u8) ![]u8 {
+    const fname = try std.fmt.allocPrint(gpa, "{s}.json", .{key});
+    defer gpa.free(fname);
+    return fs_util.path.join(gpa, &.{ cas_root, "models", fname });
+}
+
+pub fn storeCachedModel(
+    gpa: Allocator,
+    io: Io,
+    cas: *cas_mod.CacheStore,
+    key: *const [64]u8,
+    json_bytes: []const u8,
+) !void {
+    const path = try modelCachePathAlloc(gpa, cas.root_dir, key);
+    defer gpa.free(path);
+    try fs_util.writeFileAtomic(gpa, io, path, json_bytes);
+}
+
+pub fn loadCachedModel(
+    gpa: Allocator,
+    io: Io,
+    cas: *cas_mod.CacheStore,
+    key: *const [64]u8,
+) !?ParsedModel {
+    const path = try modelCachePathAlloc(gpa, cas.root_dir, key);
+    defer gpa.free(path);
+    const raw = fs_util.readFileAlloc(gpa, io, path, 32 * 1024 * 1024) catch return null;
+    defer gpa.free(raw);
+
+    const parsed = std.json.parseFromSlice(ToolingModelContract, gpa, raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
+    errdefer parsed.deinit();
+
+    if (parsed.value.schema_version != 1) {
+        parsed.deinit();
+        return null;
+    }
+
+    // Validate that every referenced JAR still exists on disk; otherwise trigger clean re-extraction.
+    for (parsed.value.projects) |p| {
+        for ([_][]const []const u8{
+            p.compile_classpath,
+            p.runtime_classpath,
+            p.test_compile_classpath,
+            p.test_runtime_classpath,
+        }) |cp| {
+            for (cp) |jar_p| {
+                if (!fs_util.fileExists(io, jar_p)) {
+                    parsed.deinit();
+                    return null;
+                }
+            }
+        }
+    }
+    return .{ .parsed = parsed };
+}
+
+pub fn canBuildHydratedModelNatively(contract: *const ToolingModelContract) bool {
+    if (contract.projects.len == 0) return false;
+    for (contract.projects) |p| {
+        for (p.plugins) |pid| {
+            switch (model.PluginKind.fromId(pid)) {
+                .java, .java_library, .application, .groovy, .maven_publish, .kotlin_jvm => {},
+                else => return false,
+            }
+        }
+    }
+    return true;
+}
+
+pub fn extractOrLoadCachedModel(
+    gpa: Allocator,
+    io: Io,
+    ws: *const model.WorkspaceConfig,
+    cas: *cas_mod.CacheStore,
+    env_map: *const std.process.Environ.Map,
+    cli_props: []const model.KeyValPair,
+    build_metrics: ?*metrics.BuildMetrics,
+    stdout: *Io.Writer,
+    opts: BridgeBuildOptions,
+) !?ParsedModel {
+    const key = try computeModelCacheKey(gpa, io, ws, cli_props);
+    if (!opts.no_cache and !opts.rerun_tasks) {
+        if (try loadCachedModel(gpa, io, cas, &key)) |hit| {
+            if (build_metrics) |m| m.recordTask(":bridge:extractModel", .from_cache, 0, key) catch {};
+            return hit;
+        }
+    }
+
+    const gradlew_path = (try findGradleExecutable(gpa, io, ws.root_dir, env_map)) orelse return null;
+    defer gpa.free(gradlew_path);
+
+    const models_dir = try fs_util.path.join(gpa, &.{ cas.root_dir, "models" });
+    defer gpa.free(models_dir);
+    try fs_util.createDirPath(io, models_dir);
+    const init_path = try fs_util.path.join(gpa, &.{ models_dir, "eldrag-export-model.init.gradle" });
+    defer gpa.free(init_path);
+    try fs_util.writeFileAtomic(gpa, io, init_path, eldrag_model_init_script);
+
+    const tmp_name = try std.fmt.allocPrint(gpa, "{s}.tmp.json", .{key});
+    defer gpa.free(tmp_name);
+    const out_path = try fs_util.path.join(gpa, &.{ models_dir, tmp_name });
+    defer gpa.free(out_path);
+    defer fs_util.deleteFileIfExists(io, out_path) catch {};
+
+    const out_prop = try std.fmt.allocPrint(gpa, "-PeldragModelOut={s}", .{out_path});
+    defer gpa.free(out_prop);
+
+    var child_env = try env_map.clone(gpa);
+    defer child_env.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    var prop_flags: std.ArrayList([]u8) = .empty;
+    defer {
+        for (prop_flags.items) |pf| gpa.free(pf);
+        prop_flags.deinit(gpa);
+    }
+    try argv.appendSlice(gpa, &.{
+        gradlew_path,
+        "--no-daemon",
+        "-Dorg.gradle.daemon=false",
+        "-I",
+        init_path,
+        ":eldragExportModel",
+        out_prop,
+        "--console=plain",
+        "-q",
+    });
+    if (opts.offline) try argv.append(gpa, "--offline");
+    for (cli_props) |pp| {
+        const flag = try std.fmt.allocPrint(gpa, "-P{s}={s}", .{ pp.key, pp.val });
+        try prop_flags.append(gpa, flag);
+        try argv.append(gpa, flag);
+    }
+
+    if (!opts.quiet) {
+        try stdout.writeAll("[eldrag] Extracting Tier 2 Gradle model (cached for future zero-JVM builds)...\n");
+        try stdout.flush();
+    }
+
+    const t0 = Io.Clock.awake.now(io);
+    if (build_metrics) |m| m.recordProcessSpawn();
+    progress.idle();
+    var child = std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = ws.root_dir },
+        .environ_map = &child_env,
+        .stdout = if (opts.quiet) .ignore else .inherit,
+        .stderr = if (opts.quiet) .ignore else .inherit,
+    }) catch return null;
+    const term = child.wait(io) catch return null;
+    const dur_ms = t0.untilNow(io, .awake).toMilliseconds();
+    if (!term.success()) {
+        if (build_metrics) |m| m.recordTask(":bridge:extractModel", .failed, dur_ms, key) catch {};
+        return null;
+    }
+
+    const raw = fs_util.readFileAlloc(gpa, io, out_path, 32 * 1024 * 1024) catch return null;
+    defer gpa.free(raw);
+    const parsed = std.json.parseFromSlice(ToolingModelContract, gpa, raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
+    errdefer parsed.deinit();
+    if (parsed.value.schema_version != 1) {
+        parsed.deinit();
+        return null;
+    }
+    try storeCachedModel(gpa, io, cas, &key, raw);
+    if (build_metrics) |m| m.recordTask(":bridge:extractModel", .executed, dur_ms, key) catch {};
+    return .{ .parsed = parsed };
+}
+
+fn isSiblingBuildJar(contract: *const ToolingModelContract, jar_path: []const u8) bool {
+    for (contract.projects) |p| {
+        if (std.mem.startsWith(u8, jar_path, p.dir) and
+            std.mem.indexOf(u8, jar_path[p.dir.len..], "/build/libs/") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn filterExternalJars(a: Allocator, contract: *const ToolingModelContract, cp: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (cp) |jar_p| {
+        if (isSiblingBuildJar(contract, jar_p)) continue;
+        try out.append(a, try a.dupe(u8, jar_p));
+    }
+    return out.items;
+}
+
+pub fn hydrateWorkspaceFromModel(
+    gpa: Allocator,
+    io: Io,
+    base_ws: *const model.WorkspaceConfig,
+    contract: *const ToolingModelContract,
+) !model.WorkspaceConfig {
+    _ = io;
+    var ws = try model.WorkspaceConfig.init(gpa, contract.root_name, base_ws.root_dir);
+    errdefer ws.deinit();
+    const a = ws.alloc();
+
+    if (base_ws.settings_file) |sf| ws.settings_file = try a.dupe(u8, sf);
+    ws.settings_sha256 = base_ws.settings_sha256;
+    var cpit = base_ws.cli_properties.iterator();
+    while (cpit.next()) |kv| {
+        try ws.cli_properties.put(try a.dupe(u8, kv.key_ptr.*), try a.dupe(u8, kv.value_ptr.*));
+    }
+    var evit = base_ws.ext_vars.iterator();
+    while (evit.next()) |kv| {
+        try ws.ext_vars.put(try a.dupe(u8, kv.key_ptr.*), try a.dupe(u8, kv.value_ptr.*));
+    }
+
+    for (contract.projects) |mp| {
+        const leaf = if (mp.name.len > 0)
+            try a.dupe(u8, mp.name)
+        else if (std.mem.lastIndexOfScalar(u8, mp.path, ':')) |idx|
+            (if (idx + 1 < mp.path.len) try a.dupe(u8, mp.path[idx + 1 ..]) else try a.dupe(u8, contract.root_name))
+        else
+            try a.dupe(u8, mp.path);
+
+        var proj: model.ProjectConfig = .{
+            .path = try a.dupe(u8, mp.path),
+            .name = leaf,
+            .dir = try a.dupe(u8, mp.dir),
+            .group = try a.dupe(u8, mp.group),
+            .version = try a.dupe(u8, mp.version),
+            .has_explicit_version = !std.mem.eql(u8, mp.version, "0.1.0"),
+        };
+        if (base_ws.findProject(mp.path)) |bp| {
+            if (bp.source_file) |sf| proj.source_file = try a.dupe(u8, sf);
+            proj.script_sha256 = bp.script_sha256;
+        }
+        proj.java.release = mp.java_release;
+        if (mp.main_class) |mc| proj.java.main_class = try a.dupe(u8, mc);
+        if (mp.android_namespace) |v| proj.android.namespace = try a.dupe(u8, v);
+        if (mp.android_application_id) |v| proj.android.application_id = try a.dupe(u8, v);
+        if (mp.android_compile_sdk) |v| proj.android.compile_sdk = try a.dupe(u8, v);
+        if (mp.android_min_sdk) |v| proj.android.min_sdk = try a.dupe(u8, v);
+        if (mp.android_target_sdk) |v| proj.android.target_sdk = try a.dupe(u8, v);
+        for (mp.plugins) |pid| {
+            try proj.addPlugin(a, .{ .kind = model.PluginKind.fromId(pid), .id = try a.dupe(u8, pid) });
+        }
+        if (proj.plugins.items.len == 0) {
+            try proj.addPlugin(a, .{ .kind = .java, .id = "java" });
+        }
+        for (mp.project_deps) |pd| {
+            try proj.dependencies.append(a, .{ .scope = .implementation, .target = .{ .project = try a.dupe(u8, pd) } });
+        }
+        proj.prebuilt_classpaths = .{
+            .compile_jars = try filterExternalJars(a, contract, mp.compile_classpath),
+            .runtime_jars = try filterExternalJars(a, contract, mp.runtime_classpath),
+            .test_compile_jars = try filterExternalJars(a, contract, mp.test_compile_classpath),
+            .test_runtime_jars = try filterExternalJars(a, contract, mp.test_runtime_classpath),
+        };
+        try ws.projects.append(a, proj);
+    }
+
+    return ws;
+}
 
 pub const ProjectCompatSummary = struct {
     project_path: []const u8,
@@ -83,13 +522,29 @@ pub fn canBuildNativelyAndroid(ws: *const model.WorkspaceConfig) bool {
     return has_android_app;
 }
 
+pub fn canBuildNativelyAndroidLibrary(ws: *const model.WorkspaceConfig) bool {
+    var has_lib = false;
+    for (ws.projects.items) |proj| {
+        if (proj.hasPlugin(.android_app)) return false;
+        if (proj.hasPlugin(.android_lib) or proj.hasPlugin(.android_fused_library)) has_lib = true;
+        if (proj.android.is_react_native) return false;
+        for (proj.plugins.items) |p| {
+            switch (p.kind) {
+                .groovy, .unknown, .react_native => return false,
+                else => {},
+            }
+        }
+    }
+    return has_lib;
+}
+
 /// Evaluates Gradle compatibility explicitly across the three independent axes:
 /// 1. Configuration Compatibility (DSL / settings parsing)
 /// 2. Task Execution Compatibility (native DAG vs custom Gradle tasks)
 /// 3. Plugin Compatibility (built-in JVM plugins vs third-party / Android / RN plugins)
 pub fn analyzeWorkspaceCompatibility(gpa: Allocator, ws: *const model.WorkspaceConfig) !CompatReport {
     const summaries = try gpa.alloc(ProjectCompatSummary, ws.projects.items.len);
-    const native_android = canBuildNativelyAndroid(ws);
+    const native_android = canBuildNativelyAndroid(ws) or canBuildNativelyAndroidLibrary(ws);
     var overall: TierStatus = .full_native;
 
     for (ws.projects.items, 0..) |proj, i| {
@@ -99,8 +554,8 @@ pub fn analyzeWorkspaceCompatibility(gpa: Allocator, ws: *const model.WorkspaceC
 
         for (proj.plugins.items) |p| {
             switch (p.kind) {
-                .java, .java_library, .application, .maven_publish, .groovy, .kotlin_jvm, .kotlin_kapt, .ksp, .kotlin_serialization, .kotlin_allopen, .kotlin_spring, .kotlin_noarg, .kotlin_jpa => {},
-                .kotlin_parcelize, .hilt, .room, .android_app, .android_lib, .android_test, .kotlin_android, .kotlin_compose, .baselineprofile, .google_services, .firebase_crashlytics, .react_native => {
+                .java, .java_library, .java_test_fixtures, .application, .maven_publish, .groovy, .kotlin_jvm, .kotlin_multiplatform, .kotlin_kapt, .ksp, .kotlin_serialization, .kotlin_allopen, .kotlin_spring, .kotlin_noarg, .kotlin_jpa => {},
+                .kotlin_parcelize, .hilt, .room, .android_app, .android_lib, .android_dynamic_feature, .android_asset_pack, .android_asset_pack_bundle, .android_fused_library, .android_test, .kotlin_android, .kotlin_compose, .baselineprofile, .google_services, .firebase_crashlytics, .nav_safeargs, .protobuf, .secrets_gradle, .oss_licenses, .expo, .sqldelight, .react_native => {
                     if (!native_android) {
                         plg = .unsupported_native;
                     }
@@ -199,6 +654,7 @@ pub const BridgeBuildOptions = struct {
     rerun_tasks: bool = false,
     offline: bool = false,
     quiet: bool = false,
+    project_properties: []const model.KeyValPair = &.{},
 };
 
 pub const BridgeBuildResult = struct {
@@ -293,8 +749,18 @@ pub fn executeEphemeralBridge(
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
+    var prop_flags: std.ArrayList([]u8) = .empty;
+    defer {
+        for (prop_flags.items) |pf| gpa.free(pf);
+        prop_flags.deinit(gpa);
+    }
     try argv.append(gpa, gradlew_path);
     for (mapped) |t| try argv.append(gpa, t);
+    for (opts.project_properties) |pp| {
+        const flag = try std.fmt.allocPrint(gpa, "-P{s}={s}", .{ pp.key, pp.val });
+        try prop_flags.append(gpa, flag);
+        try argv.append(gpa, flag);
+    }
     try argv.appendSlice(gpa, &.{
         "--no-daemon",
         "-Dorg.gradle.daemon=false",
@@ -515,4 +981,76 @@ test "analyzeWorkspaceCompatibility separates configuration, task, and plugin co
     try testing.expectEqual(TierStatus.unsupported_native, report2.overall);
     try testing.expectEqual(TierStatus.full_native, report2.projects[0].plugin_compat);
     try testing.expectEqual(TierStatus.unsupported_native, report2.projects[1].plugin_compat);
+}
+
+test "ToolingModelContract cache key, disk invalidation, and workspace hydration round-trip" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const build_f = try fs_util.path.join(gpa, &.{ base, "build.gradle.kts" });
+    defer gpa.free(build_f);
+    try fs_util.writeFileAtomic(gpa, io, build_f, "plugins { application }\n");
+    const cas_dir = try fs_util.path.join(gpa, &.{ base, ".cas" });
+    defer gpa.free(cas_dir);
+    const fake_jar = try fs_util.path.join(gpa, &.{ base, "libs", "dep.jar" });
+    defer gpa.free(fake_jar);
+    try fs_util.writeFileAtomic(gpa, io, fake_jar, "JAR");
+
+    var ws = try model.WorkspaceConfig.init(gpa, "t2-demo", base);
+    defer ws.deinit();
+    try ws.projects.append(ws.alloc(), .{
+        .path = ":",
+        .name = "t2-demo",
+        .dir = base,
+        .source_file = try ws.alloc().dupe(u8, build_f),
+    });
+
+    const k1 = try computeModelCacheKey(gpa, io, &ws, &.{.{ .key = "env", .val = "dev" }});
+    const k2 = try computeModelCacheKey(gpa, io, &ws, &.{.{ .key = "env", .val = "prod" }});
+    try testing.expect(!std.mem.eql(u8, &k1, &k2));
+
+    var cas = try cas_mod.CacheStore.init(gpa, io, cas_dir, null);
+    defer cas.deinit();
+
+    const json = try std.json.Stringify.valueAlloc(gpa, ToolingModelContract{
+        .gradle_version = "8.10",
+        .root_name = "t2-demo",
+        .projects = &.{.{
+            .path = ":",
+            .dir = base,
+            .name = "t2-demo",
+            .plugins = &.{"application"},
+            .compile_classpath = &.{fake_jar},
+            .runtime_classpath = &.{fake_jar},
+            .test_compile_classpath = &.{},
+            .test_runtime_classpath = &.{},
+            .main_class = "demo.Main",
+            .android_namespace = "com.demo.app",
+            .android_compile_sdk = "35",
+        }},
+    }, .{});
+    defer gpa.free(json);
+    try storeCachedModel(gpa, io, &cas, &k1, json);
+
+    // Hit while referenced JAR exists
+    var loaded = (try loadCachedModel(gpa, io, &cas, &k1)).?;
+    defer loaded.deinit();
+    try testing.expect(canBuildHydratedModelNatively(loaded.contract()));
+
+    var hydrated = try hydrateWorkspaceFromModel(gpa, io, &ws, loaded.contract());
+    defer hydrated.deinit();
+    try testing.expectEqualStrings("demo.Main", hydrated.projects.items[0].java.main_class.?);
+    try testing.expectEqualStrings("com.demo.app", hydrated.projects.items[0].android.namespace.?);
+    try testing.expectEqualStrings("35", hydrated.projects.items[0].android.compile_sdk.?);
+    try testing.expectEqual(@as(usize, 1), hydrated.projects.items[0].prebuilt_classpaths.?.compile_jars.len);
+
+    // Deleting referenced JAR invalidates cache entry cleanly
+    try fs_util.deleteFileIfExists(io, fake_jar);
+    try testing.expect((try loadCachedModel(gpa, io, &cas, &k1)) == null);
 }
