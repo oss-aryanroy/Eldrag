@@ -41,6 +41,10 @@ pub const Variant = struct {
     proguard_files: []const []const u8,
     manifest_placeholders: []const model.KeyValPair,
     build_config_fields: []const model.BuildConfigEntry,
+    res_values: []const model.ResValueEntry = &.{},
+    consumer_proguard_files: []const []const u8 = &.{},
+    cmake_flags: model.NativeBuildFlags = .{},
+    ndk_build_flags: model.NativeBuildFlags = .{},
     /// `src/<name>` directories on top of `src/main`, lowest priority first.
     source_sets: []const []const u8,
 
@@ -235,6 +239,21 @@ pub fn resolve(a: Allocator, cfg: model.AndroidConfig, ref: Ref) !Variant {
             try fields.append(a, f);
         }
     }
+    var res_vals: std.ArrayList(model.ResValueEntry) = .empty;
+    for ([_][]const model.ResValueEntry{ cfg.res_values, both.res_values }) |list| {
+        next: for (list) |rv| {
+            for (res_vals.items) |*have| {
+                if (std.mem.eql(u8, have.res_type, rv.res_type) and std.mem.eql(u8, have.name, rv.name)) {
+                    have.* = rv;
+                    continue :next;
+                }
+            }
+            try res_vals.append(a, rv);
+        }
+    }
+    var consumer_pg: std.ArrayList([]const u8) = .empty;
+    try consumer_pg.appendSlice(a, cfg.consumer_proguard_files);
+    try consumer_pg.appendSlice(a, both.consumer_proguard_files);
 
     return .{
         .ref = ref,
@@ -257,6 +276,10 @@ pub fn resolve(a: Allocator, cfg: model.AndroidConfig, ref: Ref) !Variant {
         .proguard_files = both.proguard_files,
         .manifest_placeholders = placeholders.items,
         .build_config_fields = fields.items,
+        .res_values = res_vals.items,
+        .consumer_proguard_files = consumer_pg.items,
+        .cmake_flags = try cfg.cmake_flags.merge(a, both.cmake_flags),
+        .ndk_build_flags = try cfg.ndk_build_flags.merge(a, both.ndk_build_flags),
         .source_sets = sets.items,
     };
 }

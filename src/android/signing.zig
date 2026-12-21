@@ -22,6 +22,7 @@ pub const Outcome = union(enum) {
 pub const Context = struct {
     io: Io,
     env: ?*const std.process.Environ.Map,
+    cli_props: ?*const std.StringHashMap([]const u8) = null,
     root_dir: []const u8,
     module_dir: []const u8,
 };
@@ -67,7 +68,10 @@ fn read(a: Allocator, ctx: Context, ref: model.ValueRef) !?[]const u8 {
         .literal => return ref.key,
         .env => return if (ctx.env) |env| env.get(ref.key) else null,
         .gradle_property => {
-            // Gradle's own order: the environment, then the user's gradle.properties, then the project's.
+            // Gradle's own order: -P CLI flags, the environment, the user's gradle.properties, then the project's and module's.
+            if (ctx.cli_props) |cp| {
+                if (cp.get(ref.key)) |v| return v;
+            }
             if (ctx.env) |env| {
                 if (env.get(try std.fmt.allocPrint(a, "ORG_GRADLE_PROJECT_{s}", .{ref.key}))) |v| return v;
                 const user_home = env.get("GRADLE_USER_HOME") orelse
@@ -76,7 +80,11 @@ fn read(a: Allocator, ctx: Context, ref: model.ValueRef) !?[]const u8 {
                     if (try fromFile(a, ctx.io, try fs_util.path.join(a, &.{ dir, "gradle.properties" }), ref.key)) |v| return v;
                 }
             }
-            return fromFile(a, ctx.io, try fs_util.path.join(a, &.{ ctx.root_dir, "gradle.properties" }), ref.key);
+            if (try fromFile(a, ctx.io, try fs_util.path.join(a, &.{ ctx.root_dir, "gradle.properties" }), ref.key)) |v| return v;
+            if (!std.mem.eql(u8, ctx.module_dir, ctx.root_dir)) {
+                return fromFile(a, ctx.io, try fs_util.path.join(a, &.{ ctx.module_dir, "gradle.properties" }), ref.key);
+            }
+            return null;
         },
         .properties_file => {
             const base = if (ref.file_from_root) ctx.root_dir else ctx.module_dir;
@@ -156,4 +164,32 @@ test "resolve reads each value from where the script points" {
 
     const none = try resolve(a, ctx, .{ .name = "release", .store_file = .{ .from = .env, .key = "UNSET" } });
     try testing.expectEqualStrings("storeFile", none.missing);
+}
+
+test "cli -P property overrides ORG_GRADLE_PROJECT env and gradle.properties" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const mod_dir = try fs_util.path.join(a, &.{ root, "app" });
+    try fs_util.createDirPath(io, mod_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "gradle.properties", .data = "foo=from-root\nonlyRoot=root\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/gradle.properties", .data = "onlyMod=mod\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("ORG_GRADLE_PROJECT_foo", "from-env");
+    var cli = std.StringHashMap([]const u8).init(a);
+    try cli.put("foo", "from-cli");
+
+    const ctx: Context = .{ .io = io, .env = &env, .cli_props = &cli, .root_dir = root, .module_dir = mod_dir };
+    try testing.expectEqualStrings("from-cli", (try value(a, ctx, .{ .from = .gradle_property, .key = "foo" })).?);
+    const ctx_no_cli: Context = .{ .io = io, .env = &env, .root_dir = root, .module_dir = mod_dir };
+    try testing.expectEqualStrings("from-env", (try value(a, ctx_no_cli, .{ .from = .gradle_property, .key = "foo" })).?);
+    try testing.expectEqualStrings("root", (try value(a, ctx, .{ .from = .gradle_property, .key = "onlyRoot" })).?);
+    try testing.expectEqualStrings("mod", (try value(a, ctx, .{ .from = .gradle_property, .key = "onlyMod" })).?);
 }

@@ -2,7 +2,9 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("../fs_util.zig");
+const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
+const model = @import("../model/build_model.zig");
 const java_tc = @import("../toolchain/java.zig");
 const sdk_mod = @import("sdk.zig");
 const aar_mod = @import("aar.zig");
@@ -10,7 +12,19 @@ const aar_mod = @import("aar.zig");
 pub const ResourceDirInput = struct {
     dir_path: []const u8,
     label: []const u8,
+    /// When set (e.g. an AAR's SHA-256), caches the whole directory's compiled `.flat.zip`
+    /// under `<flat_cache_dir>/aar/<immutable_key>_<crunch>.flat.zip`.
+    immutable_key: ?[]const u8 = null,
 };
+
+pub fn computeFlatFileKey(no_crunch: bool, rel_path: []const u8, file_sha256: *const [64]u8) [64]u8 {
+    var h = hash.Hasher.init();
+    h.updateTag("aapt2:flatFile:v1");
+    h.updateInt(u8, if (no_crunch) 1 else 0);
+    h.updateStr(rel_path);
+    h.updateRaw(file_sha256);
+    return h.finalHex();
+}
 
 pub const ResourceLinkOptions = struct {
     sdk: *const sdk_mod.AndroidSdk,
@@ -25,12 +39,18 @@ pub const ResourceLinkOptions = struct {
     version_name: []const u8 = "1.0",
     debug: bool = true,
     scratch_dir: []const u8,
+    /// Optional persistent directory storing incremental per-file and per-AAR `.flat.zip` outputs.
+    flat_cache_dir: ?[]const u8 = null,
     output_ap_path: []const u8,
     output_r_java_dir: []const u8,
     output_r_txt_path: ?[]const u8 = null,
     output_proguard_rules_path: ?[]const u8 = null,
     proto_format: bool = false,
     non_final_ids: bool = false,
+    no_compress: []const []const u8 = &.{},
+    res_configs: []const []const u8 = &.{},
+    additional_parameters: []const []const u8 = &.{},
+    cruncher_enabled: ?bool = null,
     argfile_path: []const u8,
     max_jobs: usize = 0,
 };
@@ -61,38 +81,116 @@ pub fn compileAndLinkResources(
         try fs_util.createDirPath(io, ap_parent);
     }
 
-    const zip_paths = try gpa.alloc([]u8, active.items.len);
-    const comp_ok = try gpa.alloc(bool, active.items.len);
-    const comp_logs = try gpa.alloc([]u8, active.items.len);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const no_crunch = if (opts.cruncher_enabled) |ce| !ce else opts.debug;
+
+    const CompileJob = struct {
+        is_dir: bool,
+        input_path: []const u8,
+        out_zip_path: []const u8,
+        tmp_zip_path: ?[]const u8 = null,
+    };
+
+    var link_inputs = try a.alloc([]const []const u8, active.items.len);
+    for (link_inputs) |*li| li.* = &.{};
+    var jobs: std.ArrayList(CompileJob) = .empty;
+
+    if (opts.flat_cache_dir) |fc_dir| {
+        const aar_fc_dir = try fs_util.path.join(a, &.{ fc_dir, "aar" });
+        const file_fc_dir = try fs_util.path.join(a, &.{ fc_dir, "file" });
+        try fs_util.createDirPath(io, aar_fc_dir);
+        try fs_util.createDirPath(io, file_fc_dir);
+
+        for (active.items, 0..) |rd, i| {
+            if (rd.immutable_key) |ikey| {
+                const cached_zip = try std.fmt.allocPrint(a, "{s}/{s}_{d}.flat.zip", .{ aar_fc_dir, ikey, @intFromBool(no_crunch) });
+                if (!fs_util.fileExists(io, cached_zip)) {
+                    var rand_b: [4]u8 = undefined;
+                    io.random(&rand_b);
+                    const tmp_zip = try std.fmt.allocPrint(a, "{s}.tmp.{s}", .{ cached_zip, std.fmt.bytesToHex(rand_b, .lower) });
+                    try jobs.append(a, .{
+                        .is_dir = true,
+                        .input_path = rd.dir_path,
+                        .out_zip_path = cached_zip,
+                        .tmp_zip_path = tmp_zip,
+                    });
+                }
+                const one = try a.alloc([]const u8, 1);
+                one[0] = cached_zip;
+                link_inputs[i] = one;
+            } else {
+                const files = try fs_util.collectFilesSorted(gpa, io, rd.dir_path, null);
+                defer fs_util.freeStringList(gpa, files);
+                if (files.len > 0 and files.len <= 256) {
+                    var file_zips: std.ArrayList([]const u8) = .empty;
+                    for (files) |rel| {
+                        const abs_f = try fs_util.path.join(a, &.{ rd.dir_path, rel });
+                        const fsha = try hash.sha256File(io, abs_f);
+                        const fk = computeFlatFileKey(no_crunch, rel, &fsha);
+                        const cached_zip = try std.fmt.allocPrint(a, "{s}/{s}.flat.zip", .{ file_fc_dir, &fk });
+                        if (!fs_util.fileExists(io, cached_zip)) {
+                            var rand_b: [4]u8 = undefined;
+                            io.random(&rand_b);
+                            const tmp_zip = try std.fmt.allocPrint(a, "{s}.tmp.{s}", .{ cached_zip, std.fmt.bytesToHex(rand_b, .lower) });
+                            try jobs.append(a, .{
+                                .is_dir = false,
+                                .input_path = abs_f,
+                                .out_zip_path = cached_zip,
+                                .tmp_zip_path = tmp_zip,
+                            });
+                        }
+                        try file_zips.append(a, cached_zip);
+                    }
+                    link_inputs[i] = file_zips.items;
+                } else {
+                    const out_zip = try std.fmt.allocPrint(a, "{s}/{d:0>3}_{s}.flat.zip", .{ opts.scratch_dir, i, sanitizeLabel(rd.label) });
+                    try jobs.append(a, .{
+                        .is_dir = true,
+                        .input_path = rd.dir_path,
+                        .out_zip_path = out_zip,
+                    });
+                    const one = try a.alloc([]const u8, 1);
+                    one[0] = out_zip;
+                    link_inputs[i] = one;
+                }
+            }
+        }
+    } else {
+        for (active.items, 0..) |rd, i| {
+            const out_zip = try std.fmt.allocPrint(a, "{s}/{d:0>3}_{s}.flat.zip", .{ opts.scratch_dir, i, sanitizeLabel(rd.label) });
+            try jobs.append(a, .{
+                .is_dir = true,
+                .input_path = rd.dir_path,
+                .out_zip_path = out_zip,
+            });
+            const one = try a.alloc([]const u8, 1);
+            one[0] = out_zip;
+            link_inputs[i] = one;
+        }
+    }
+
+    const comp_ok = try gpa.alloc(bool, jobs.items.len);
+    const comp_logs = try gpa.alloc([]u8, jobs.items.len);
     defer {
-        for (zip_paths) |zp| if (zp.len > 0) gpa.free(zp);
-        gpa.free(zip_paths);
         gpa.free(comp_ok);
         for (comp_logs) |cl| if (cl.len > 0) gpa.free(cl);
         gpa.free(comp_logs);
     }
-    @memset(zip_paths, &.{});
     @memset(comp_ok, false);
     @memset(comp_logs, &.{});
 
-    for (active.items, 0..) |rd, i| {
-        zip_paths[i] = try std.fmt.allocPrint(gpa, "{s}/{d:0>3}_{s}.flat.zip", .{
-            opts.scratch_dir,
-            i,
-            sanitizeLabel(rd.label),
-        });
-    }
-
-    // 1. Parallel `aapt2 compile` across all resource directories
-    if (active.items.len > 0) {
+    // 1. Parallel `aapt2 compile` across missed dirs / resource files
+    if (jobs.items.len > 0) {
         var next_idx = std.atomic.Value(usize).init(0);
         const Ctx = struct {
             gpa: Allocator,
             io: Io,
             aapt2: []const u8,
-            debug: bool,
-            items: []const ResourceDirInput,
-            zip_paths: [][]u8,
+            no_crunch: bool,
+            jobs: []const CompileJob,
             comp_ok: []bool,
             comp_logs: [][]u8,
             next_idx: *std.atomic.Value(usize),
@@ -101,20 +199,22 @@ pub fn compileAndLinkResources(
             fn run(ctx: *@This()) void {
                 while (true) {
                     const idx = ctx.next_idx.fetchAdd(1, .monotonic);
-                    if (idx >= ctx.items.len) break;
+                    if (idx >= ctx.jobs.len) break;
+                    const job = ctx.jobs[idx];
+                    const target_zip = job.tmp_zip_path orelse job.out_zip_path;
 
                     var argv: std.ArrayList([]const u8) = .empty;
                     defer argv.deinit(ctx.gpa);
                     argv.appendSlice(ctx.gpa, &.{ ctx.aapt2, "compile", "--legacy" }) catch continue;
-                    if (ctx.debug) {
+                    if (ctx.no_crunch) {
                         argv.append(ctx.gpa, "--no-crunch") catch continue;
                     }
-                    argv.appendSlice(ctx.gpa, &.{
-                        "--dir",
-                        ctx.items[idx].dir_path,
-                        "-o",
-                        ctx.zip_paths[idx],
-                    }) catch continue;
+                    if (job.is_dir) {
+                        argv.appendSlice(ctx.gpa, &.{ "--dir", job.input_path }) catch continue;
+                    } else {
+                        argv.append(ctx.gpa, job.input_path) catch continue;
+                    }
+                    argv.appendSlice(ctx.gpa, &.{ "-o", target_zip }) catch continue;
 
                     if (ctx.build_metrics) |m| m.recordProcessSpawn();
                     const res = std.process.run(ctx.gpa, ctx.io, .{
@@ -127,7 +227,20 @@ pub fn compileAndLinkResources(
                         ctx.gpa.free(res.stdout);
                         ctx.gpa.free(res.stderr);
                     }
-                    ctx.comp_ok[idx] = res.term.success();
+                    if (res.term.success()) {
+                        if (job.tmp_zip_path) |tmp_p| {
+                            Io.Dir.renameAbsolute(tmp_p, job.out_zip_path, ctx.io) catch {
+                                fs_util.deleteFileIfExists(ctx.io, tmp_p) catch {};
+                                if (!fs_util.fileExists(ctx.io, job.out_zip_path)) {
+                                    ctx.comp_logs[idx] = std.fmt.allocPrint(ctx.gpa, "failed to move {s} -> {s}", .{ tmp_p, job.out_zip_path }) catch &.{};
+                                    continue;
+                                }
+                            };
+                        }
+                        ctx.comp_ok[idx] = true;
+                    } else if (job.tmp_zip_path) |tmp_p| {
+                        fs_util.deleteFileIfExists(ctx.io, tmp_p) catch {};
+                    }
                     ctx.comp_logs[idx] = java_tc.joinOutput(ctx.gpa, res.stdout, res.stderr) catch &.{};
                 }
             }
@@ -137,9 +250,8 @@ pub fn compileAndLinkResources(
             .gpa = gpa,
             .io = io,
             .aapt2 = opts.sdk.aapt2_path,
-            .debug = opts.debug,
-            .items = active.items,
-            .zip_paths = zip_paths,
+            .no_crunch = no_crunch,
+            .jobs = jobs.items,
             .comp_ok = comp_ok,
             .comp_logs = comp_logs,
             .next_idx = &next_idx,
@@ -147,7 +259,7 @@ pub fn compileAndLinkResources(
         };
 
         const cpu = std.Thread.getCpuCount() catch 4;
-        const workers = @min(if (opts.max_jobs > 0) opts.max_jobs else cpu, active.items.len);
+        const workers = @min(if (opts.max_jobs > 0) opts.max_jobs else cpu, jobs.items.len);
         if (workers <= 1) {
             ctx.run();
         } else {
@@ -249,13 +361,27 @@ pub fn compileAndLinkResources(
     if (opts.non_final_ids) {
         try link_argv.append(gpa, "--non-final-ids");
     }
+    for (opts.no_compress) |ext| {
+        try link_argv.appendSlice(gpa, &.{ "-0", ext });
+    }
+    var res_cfg_joined: ?[]u8 = null;
+    defer if (res_cfg_joined) |rc| gpa.free(rc);
+    if (opts.res_configs.len > 0) {
+        res_cfg_joined = try std.mem.join(gpa, ",", opts.res_configs);
+        try link_argv.appendSlice(gpa, &.{ "-c", res_cfg_joined.? });
+    }
+    for (opts.additional_parameters) |ap| {
+        try link_argv.append(gpa, ap);
+    }
 
-    // Lowest-priority zip as base positional input, remaining zips via `-R <zip>` overlays
-    for (zip_paths, 0..) |zp, idx| {
-        if (idx > 0) {
-            try link_argv.append(gpa, "-R");
+    // Lowest-priority zip(s) as base positional inputs, remaining dirs' zips via `-R <zip>` overlays
+    for (link_inputs, 0..) |dir_zips, idx| {
+        for (dir_zips) |zp| {
+            if (idx > 0) {
+                try link_argv.append(gpa, "-R");
+            }
+            try link_argv.append(gpa, zp);
         }
-        try link_argv.append(gpa, zp);
     }
     _ = opts.argfile_path;
 
@@ -280,6 +406,125 @@ pub fn compileAndLinkResources(
 fn sanitizeLabel(raw: []const u8) []const u8 {
     _ = raw;
     return "res";
+}
+
+fn appendXmlEscaped(gpa: Allocator, buf: *std.ArrayList(u8), text: []const u8) !void {
+    for (text) |c| switch (c) {
+        '&' => try buf.appendSlice(gpa, "&amp;"),
+        '<' => try buf.appendSlice(gpa, "&lt;"),
+        '>' => try buf.appendSlice(gpa, "&gt;"),
+        '"' => try buf.appendSlice(gpa, "&quot;"),
+        '\'' => try buf.appendSlice(gpa, "&apos;"),
+        else => try buf.append(gpa, c),
+    };
+}
+
+/// Generates `values/gradleResValues.xml` for `resValue(...)` DSL entries.
+pub fn writeGradleResValuesXml(
+    gpa: Allocator,
+    io: Io,
+    out_res_dir: []const u8,
+    res_values: []const model.ResValueEntry,
+) !bool {
+    if (res_values.len == 0) return false;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+    for (res_values) |rv| {
+        const tag = if (std.mem.eql(u8, rv.res_type, "string") or
+            std.mem.eql(u8, rv.res_type, "bool") or
+            std.mem.eql(u8, rv.res_type, "integer") or
+            std.mem.eql(u8, rv.res_type, "dimen") or
+            std.mem.eql(u8, rv.res_type, "color") or
+            std.mem.eql(u8, rv.res_type, "fraction"))
+            rv.res_type
+        else
+            "item";
+        if (std.mem.eql(u8, tag, "item")) {
+            try buf.appendSlice(gpa, "  <item name=\"");
+            try appendXmlEscaped(gpa, &buf, rv.name);
+            try buf.appendSlice(gpa, "\" type=\"");
+            try appendXmlEscaped(gpa, &buf, rv.res_type);
+            try buf.appendSlice(gpa, "\">");
+        } else if (std.mem.eql(u8, tag, "string")) {
+            try buf.appendSlice(gpa, "  <string name=\"");
+            try appendXmlEscaped(gpa, &buf, rv.name);
+            try buf.appendSlice(gpa, "\" translatable=\"false\">");
+        } else {
+            try buf.appendSlice(gpa, "  <");
+            try buf.appendSlice(gpa, tag);
+            try buf.appendSlice(gpa, " name=\"");
+            try appendXmlEscaped(gpa, &buf, rv.name);
+            try buf.appendSlice(gpa, "\">");
+        }
+        try appendXmlEscaped(gpa, &buf, rv.value);
+        try buf.appendSlice(gpa, "</");
+        try buf.appendSlice(gpa, tag);
+        try buf.appendSlice(gpa, ">\n");
+    }
+    try buf.appendSlice(gpa, "</resources>\n");
+    const out_p = try fs_util.path.join(gpa, &.{ out_res_dir, "values", "gradleResValues.xml" });
+    defer gpa.free(out_p);
+    try fs_util.writeFileAtomic(gpa, io, out_p, buf.items);
+    return true;
+}
+
+/// Generates `xml/_generated_res_locale_config.xml` for `androidResources.generateLocaleConfig = true`.
+pub fn writeLocaleConfigXml(
+    gpa: Allocator,
+    io: Io,
+    out_res_dir: []const u8,
+    locales: []const []const u8,
+) !bool {
+    if (locales.len == 0) return false;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<locale-config xmlns:android=\"http://schemas.android.com/apk/res/android\">\n");
+    for (locales) |loc| {
+        try buf.appendSlice(gpa, "  <locale android:name=\"");
+        try appendXmlEscaped(gpa, &buf, loc);
+        try buf.appendSlice(gpa, "\"/>\n");
+    }
+    try buf.appendSlice(gpa, "</locale-config>\n");
+    const out_p = try fs_util.path.join(gpa, &.{ out_res_dir, "xml", "_generated_res_locale_config.xml" });
+    defer gpa.free(out_p);
+    try fs_util.writeFileAtomic(gpa, io, out_p, buf.items);
+    return true;
+}
+
+/// Collects BCP-47 locale tags from `values-<lang>` / `values-<lang>-r<REGION>` subdirectories.
+pub fn collectLocaleQualifiers(a: Allocator, io: Io, res_dirs: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+    for (res_dirs) |rd| {
+        var dir = Io.Dir.cwd().openDir(io, rd, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (ent.kind != .directory) continue;
+            if (!std.mem.startsWith(u8, ent.name, "values-")) continue;
+            const q = ent.name["values-".len..];
+            if (q.len == 2 and std.ascii.isLower(q[0]) and std.ascii.isLower(q[1])) {
+                if (!seen.contains(q)) {
+                    const dup = try a.dupe(u8, q);
+                    try seen.put(dup, {});
+                    try out.append(a, dup);
+                }
+            } else if (q.len == 6 and std.ascii.isLower(q[0]) and std.ascii.isLower(q[1]) and q[2] == '-' and q[3] == 'r' and std.ascii.isUpper(q[4]) and std.ascii.isUpper(q[5])) {
+                const tag = try std.fmt.allocPrint(a, "{s}-{s}", .{ q[0..2], q[4..6] });
+                if (!seen.contains(tag)) {
+                    try seen.put(tag, {});
+                    try out.append(a, tag);
+                }
+            }
+        }
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    return out.items;
 }
 
 pub const RTxtEntry = struct {
@@ -575,4 +820,146 @@ test "generateSlimRJavaFromSymbolTable omits final modifier when non_final_ids i
 
     try testing.expect(std.mem.indexOf(u8, content, "public static int used_str = 0x7f0c0002;") != null);
     try testing.expect(std.mem.indexOf(u8, content, "public static final int") == null);
+}
+
+test "writeGradleResValuesXml and writeLocaleConfigXml generate valid XML" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const wrote_rv = try writeGradleResValuesXml(gpa, io, base, &.{
+        .{ .res_type = "string", .name = "greeting", .value = "A & <B>" },
+        .{ .res_type = "bool", .name = "flag", .value = "true" },
+        .{ .res_type = "id", .name = "custom_id", .value = "" },
+    });
+    try testing.expect(wrote_rv);
+    const rv_p = try fs_util.path.join(gpa, &.{ base, "values", "gradleResValues.xml" });
+    defer gpa.free(rv_p);
+    const rv_xml = try fs_util.readFileAlloc(gpa, io, rv_p, 8192);
+    defer gpa.free(rv_xml);
+    try testing.expect(std.mem.indexOf(u8, rv_xml, "<string name=\"greeting\" translatable=\"false\">A &amp; &lt;B&gt;</string>") != null);
+    try testing.expect(std.mem.indexOf(u8, rv_xml, "<bool name=\"flag\">true</bool>") != null);
+    try testing.expect(std.mem.indexOf(u8, rv_xml, "<item name=\"custom_id\" type=\"id\"></item>") != null);
+
+    const fr_dir = try fs_util.path.join(gpa, &.{ base, "values-fr" });
+    defer gpa.free(fr_dir);
+    try fs_util.createDirPath(io, fr_dir);
+    const pt_dir = try fs_util.path.join(gpa, &.{ base, "values-pt-rBR" });
+    defer gpa.free(pt_dir);
+    try fs_util.createDirPath(io, pt_dir);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const locs = try collectLocaleQualifiers(arena.allocator(), io, &.{base});
+    try testing.expectEqual(@as(usize, 2), locs.len);
+    try testing.expectEqualStrings("fr", locs[0]);
+    try testing.expectEqualStrings("pt-BR", locs[1]);
+
+    const wrote_lc = try writeLocaleConfigXml(gpa, io, base, locs);
+    try testing.expect(wrote_lc);
+    const lc_p = try fs_util.path.join(gpa, &.{ base, "xml", "_generated_res_locale_config.xml" });
+    defer gpa.free(lc_p);
+    const lc_xml = try fs_util.readFileAlloc(gpa, io, lc_p, 8192);
+    defer gpa.free(lc_xml);
+    try testing.expect(std.mem.indexOf(u8, lc_xml, "<locale android:name=\"pt-BR\"/>") != null);
+}
+
+test "computeFlatFileKey is deterministic and sensitive to crunch, path, and hash" {
+    const testing = std.testing;
+    const sha_a: [64]u8 = @splat('1');
+    const sha_b: [64]u8 = @splat('2');
+    const k1 = computeFlatFileKey(true, "values/strings.xml", &sha_a);
+    const k2 = computeFlatFileKey(true, "values/strings.xml", &sha_a);
+    const k_crunch = computeFlatFileKey(false, "values/strings.xml", &sha_a);
+    const k_rel = computeFlatFileKey(true, "values/colors.xml", &sha_a);
+    const k_sha = computeFlatFileKey(true, "values/strings.xml", &sha_b);
+
+    try testing.expectEqualStrings(&k1, &k2);
+    try testing.expect(!std.mem.eql(u8, &k1, &k_crunch));
+    try testing.expect(!std.mem.eql(u8, &k1, &k_rel));
+    try testing.expect(!std.mem.eql(u8, &k1, &k_sha));
+}
+
+test "compileAndLinkResources incrementally caches per-file aapt2 outputs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var sdk = sdk_mod.discover(gpa, io, null, null, null, null) catch return;
+    defer sdk.deinit();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const res_dir = try fs_util.path.join(gpa, &.{ base, "res" });
+    defer gpa.free(res_dir);
+    const strings_p = try fs_util.path.join(gpa, &.{ res_dir, "values", "strings.xml" });
+    defer gpa.free(strings_p);
+    const colors_p = try fs_util.path.join(gpa, &.{ res_dir, "values", "colors.xml" });
+    defer gpa.free(colors_p);
+    try fs_util.writeFileAtomic(gpa, io, strings_p, "<resources><string name=\"app_name\">One</string></resources>\n");
+    try fs_util.writeFileAtomic(gpa, io, colors_p, "<resources><color name=\"c\">#ffffff</color></resources>\n");
+
+    const mf_p = try fs_util.path.join(gpa, &.{ base, "AndroidManifest.xml" });
+    defer gpa.free(mf_p);
+    try fs_util.writeFileAtomic(gpa, io, mf_p, "<manifest package=\"com.example.flat\"><application android:label=\"@string/app_name\"/></manifest>\n");
+
+    const flat_cache = try fs_util.path.join(gpa, &.{ base, "aapt2-flat" });
+    defer gpa.free(flat_cache);
+    const file_cache = try fs_util.path.join(gpa, &.{ flat_cache, "file" });
+    defer gpa.free(file_cache);
+    const scratch = try fs_util.path.join(gpa, &.{ base, "scratch" });
+    defer gpa.free(scratch);
+    const ap_out = try fs_util.path.join(gpa, &.{ base, "out.ap_" });
+    defer gpa.free(ap_out);
+    const r_java = try fs_util.path.join(gpa, &.{ base, "r_java" });
+    defer gpa.free(r_java);
+    const argfile = try fs_util.path.join(gpa, &.{ base, "aapt.args" });
+    defer gpa.free(argfile);
+
+    const r1 = try compileAndLinkResources(gpa, io, .{
+        .sdk = &sdk,
+        .res_dirs = &.{.{ .dir_path = res_dir, .label = "app" }},
+        .merged_manifest_path = mf_p,
+        .application_package = "com.example.flat",
+        .min_sdk = 24,
+        .target_sdk = sdk.compile_sdk,
+        .scratch_dir = scratch,
+        .flat_cache_dir = flat_cache,
+        .output_ap_path = ap_out,
+        .output_r_java_dir = r_java,
+        .argfile_path = argfile,
+    }, null);
+    defer gpa.free(r1.output);
+    try testing.expect(r1.success);
+
+    const files1 = try fs_util.collectFilesSorted(gpa, io, file_cache, ".flat.zip");
+    defer fs_util.freeStringList(gpa, files1);
+    try testing.expectEqual(@as(usize, 2), files1.len);
+
+    // Edit only 1 of 2 files -> only 1 new .flat.zip should be created (total 3, not 4).
+    try fs_util.writeFileAtomic(gpa, io, strings_p, "<resources><string name=\"app_name\">Two</string></resources>\n");
+    const r2 = try compileAndLinkResources(gpa, io, .{
+        .sdk = &sdk,
+        .res_dirs = &.{.{ .dir_path = res_dir, .label = "app" }},
+        .merged_manifest_path = mf_p,
+        .application_package = "com.example.flat",
+        .min_sdk = 24,
+        .target_sdk = sdk.compile_sdk,
+        .scratch_dir = scratch,
+        .flat_cache_dir = flat_cache,
+        .output_ap_path = ap_out,
+        .output_r_java_dir = r_java,
+        .argfile_path = argfile,
+    }, null);
+    defer gpa.free(r2.output);
+    try testing.expect(r2.success);
+
+    const files2 = try fs_util.collectFilesSorted(gpa, io, file_cache, ".flat.zip");
+    defer fs_util.freeStringList(gpa, files2);
+    try testing.expectEqual(@as(usize, 3), files2.len);
 }

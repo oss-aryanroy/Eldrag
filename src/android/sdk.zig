@@ -198,6 +198,14 @@ fn findPlatform(
 ) !?PlatformPick {
     if (requested_opt) |req| {
         if (parseApiLevel(req)) |lvl| {
+            // Try exact folder name first so e.g. "37.2" picks android-37.2 over android-37.0.
+            const trimmed = std.mem.trim(u8, req, " \t\r\n");
+            const stripped = if (std.mem.startsWith(u8, trimmed, "android-")) trimmed["android-".len..] else trimmed;
+            const pdir_exact = try std.fmt.allocPrint(gpa, "{s}/platforms/android-{s}/android.jar", .{ sdk_root, stripped });
+            if (fs_util.fileExists(io, pdir_exact)) {
+                return .{ .api_level = lvl, .jar_path = pdir_exact };
+            }
+            gpa.free(pdir_exact);
             const pdir = try std.fmt.allocPrint(gpa, "{s}/platforms/android-{d}/android.jar", .{ sdk_root, lvl });
             if (fs_util.fileExists(io, pdir)) {
                 return .{ .api_level = lvl, .jar_path = pdir };
@@ -208,13 +216,6 @@ fn findPlatform(
                 return .{ .api_level = lvl, .jar_path = pdir_dot0 };
             }
             gpa.free(pdir_dot0);
-            // Also try exact folder name like android-36.0
-            const stripped = if (std.mem.startsWith(u8, req, "android-")) req["android-".len..] else req;
-            const pdir_exact = try std.fmt.allocPrint(gpa, "{s}/platforms/android-{s}/android.jar", .{ sdk_root, stripped });
-            if (fs_util.fileExists(io, pdir_exact)) {
-                return .{ .api_level = lvl, .jar_path = pdir_exact };
-            }
-            gpa.free(pdir_exact);
         }
     }
 
@@ -326,4 +327,26 @@ test "AndroidSdk discovers host SDK if installed" {
     try testing.expectEqualStrings("36.0.0", sdk.build_tools_version);
     try testing.expect(fs_util.fileExists(io, sdk.aapt2_path));
     try testing.expect(fs_util.fileExists(io, sdk.d8_jar_path));
+}
+
+test "findPlatform prefers exact minor API folder android-37.2 over android-37.0" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    for ([_][]const u8{ "android-37.0", "android-37.2" }) |plat| {
+        const jar = try fs_util.path.join(gpa, &.{ root, "platforms", plat, "android.jar" });
+        defer gpa.free(jar);
+        try fs_util.writeFileAtomic(gpa, io, jar, "jar");
+    }
+
+    const picked = (try findPlatform(gpa, io, root, "37.2")).?;
+    defer gpa.free(picked.jar_path);
+    try testing.expectEqual(@as(u32, 37), picked.api_level);
+    try testing.expect(std.mem.endsWith(u8, picked.jar_path, "platforms/android-37.2/android.jar"));
 }
