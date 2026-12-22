@@ -2,10 +2,225 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fs_util = @import("../fs_util.zig");
+const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
+const cas_mod = @import("../cache/cas.zig");
 const java_tc = @import("../toolchain/java.zig");
 const jar_writer = @import("../toolchain/jar_writer.zig");
 const sdk_mod = @import("sdk.zig");
+const task_cache = @import("task_cache.zig");
+
+pub const DepBucketInput = struct {
+    jar_path: []const u8,
+    sha256: [64]u8,
+};
+
+/// Returns `1` for small dependency sets (true per-JAR pre-dexing) and `16` for larger
+/// sets so cold JVM spawns stay bounded while enabling parallel dexing and partial cache hits.
+pub fn bucketSizeForCount(count: usize) usize {
+    if (count <= 16) return 1;
+    return 16;
+}
+
+pub fn computeDepBucketKey(
+    min_sdk: u32,
+    compile_sdk: u32,
+    debug: bool,
+    desugar_hash: ?*const [64]u8,
+    items: []const DepBucketInput,
+) [64]u8 {
+    var h = hash.Hasher.init();
+    h.updateTag("android:d8Bucket:v1");
+    h.updateInt(u32, min_sdk);
+    h.updateInt(u32, compile_sdk);
+    h.updateInt(u8, if (debug) 1 else 0);
+    if (desugar_hash) |dh| h.updateRaw(dh) else h.updateTag("no-desugar");
+    h.updateInt(u64, @intCast(items.len));
+    for (items) |it| {
+        h.updateRaw(&it.sha256);
+    }
+    return h.finalHex();
+}
+
+pub const PreDexOptions = struct {
+    java_path: []const u8,
+    sdk: *const sdk_mod.AndroidSdk,
+    min_sdk: u32,
+    debug: bool = true,
+    desugared_lib_json: ?[]const u8 = null,
+    desugar_hash: ?*const [64]u8 = null,
+    deps: []const DepBucketInput,
+    all_classpath_jars: []const []const u8,
+    scratch_dir: []const u8,
+    cwd: []const u8,
+    max_jobs: usize = 0,
+};
+
+/// Pre-dexes dependency JARs into CAS-cached `.dex.zip` buckets (per-JAR when `<= 16` deps,
+/// buckets of 16 otherwise) across up to 4 parallel workers. Returns `null` if any bucket fails
+/// so the caller can fall back cleanly to monolithic D8.
+pub fn preDexDepBucketsParallel(
+    gpa: Allocator,
+    io: Io,
+    task_cas: *cas_mod.CacheStore,
+    opts: PreDexOptions,
+    build_metrics: ?*metrics.BuildMetrics,
+) !?[][]u8 {
+    if (opts.deps.len == 0) {
+        return try gpa.alloc([]u8, 0);
+    }
+    try fs_util.createDirPath(io, opts.scratch_dir);
+
+    const bucket_sz = bucketSizeForCount(opts.deps.len);
+    const num_buckets = (opts.deps.len + bucket_sz - 1) / bucket_sz;
+
+    var bucket_zips = try gpa.alloc([]u8, num_buckets);
+    @memset(bucket_zips, &.{});
+    errdefer {
+        for (bucket_zips) |p| if (p.len > 0) gpa.free(p);
+        gpa.free(bucket_zips);
+    }
+
+    const BucketJob = struct {
+        bucket_idx: usize,
+        start: usize,
+        end: usize,
+        key: [64]u8,
+        failed: bool = false,
+    };
+
+    var missed: std.ArrayList(BucketJob) = .empty;
+    defer missed.deinit(gpa);
+
+    for (0..num_buckets) |bi| {
+        const start = bi * bucket_sz;
+        const end = @min(start + bucket_sz, opts.deps.len);
+        const bk = computeDepBucketKey(opts.min_sdk, opts.sdk.compile_sdk, opts.debug, opts.desugar_hash, opts.deps[start..end]);
+        if (try task_cache.restoreCachedJar(task_cas, gpa, &bk)) |hit_val| {
+            var hit = hit_val;
+            const p = try gpa.dupe(u8, hit.jar_path);
+            hit.deinit(gpa);
+            bucket_zips[bi] = p;
+        } else {
+            try missed.append(gpa, .{
+                .bucket_idx = bi,
+                .start = start,
+                .end = end,
+                .key = bk,
+            });
+        }
+    }
+
+    if (missed.items.len > 0) {
+        const host_cores = std.Thread.getCpuCount() catch 4;
+        const limit = if (opts.max_jobs > 0) opts.max_jobs else host_cores;
+        const workers = @min(@as(usize, 4), @min(limit, missed.items.len));
+        var next_idx = std.atomic.Value(usize).init(0);
+
+        const Ctx = struct {
+            gpa: Allocator,
+            io: Io,
+            task_cas: *cas_mod.CacheStore,
+            opts: *const PreDexOptions,
+            jobs: []BucketJob,
+            bucket_zips: [][]u8,
+            next_idx: *std.atomic.Value(usize),
+            build_metrics: ?*metrics.BuildMetrics,
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    const ji = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (ji >= ctx.jobs.len) break;
+                    var job = &ctx.jobs[ji];
+                    ctx.runOne(job) catch {
+                        job.failed = true;
+                    };
+                }
+            }
+
+            fn runOne(ctx: *@This(), job: *BucketJob) !void {
+                var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+                defer arena.deinit();
+                const a = arena.allocator();
+
+                const slice = ctx.opts.deps[job.start..job.end];
+                var inputs: std.ArrayList([]const u8) = .empty;
+                for (slice) |it| try inputs.append(a, it.jar_path);
+
+                const zip_path = try std.fmt.allocPrint(a, "{s}/bucket_{d}.dex.zip", .{ ctx.opts.scratch_dir, job.bucket_idx });
+                const stage_dir = try std.fmt.allocPrint(a, "{s}/bucket_{d}_stage", .{ ctx.opts.scratch_dir, job.bucket_idx });
+                const out_dir = try std.fmt.allocPrint(a, "{s}/bucket_{d}_out", .{ ctx.opts.scratch_dir, job.bucket_idx });
+
+                var d8_out = try compileToDex(ctx.gpa, ctx.io, .{
+                    .java_path = ctx.opts.java_path,
+                    .sdk = ctx.opts.sdk,
+                    .min_sdk = ctx.opts.min_sdk,
+                    .debug = ctx.opts.debug,
+                    .intermediate = true,
+                    .input_jars_and_dirs = inputs.items,
+                    .classpath_jars = ctx.opts.all_classpath_jars,
+                    .desugared_lib_json = ctx.opts.desugared_lib_json,
+                    .output_dex_dir = out_dir,
+                    .output_zip_path = zip_path,
+                    .scratch_dir = stage_dir,
+                    .cwd = ctx.opts.cwd,
+                }, ctx.build_metrics);
+                defer d8_out.deinit(ctx.gpa);
+
+                if (!d8_out.success or !fs_util.fileExists(ctx.io, zip_path)) {
+                    job.failed = true;
+                    return;
+                }
+                task_cache.storeFilesAction(ctx.task_cas, ctx.gpa, ":app:d8DepBucket", &job.key, &.{.{
+                    .rel_path = "bucket.dex.zip",
+                    .abs_path = zip_path,
+                }}) catch {};
+                ctx.bucket_zips[job.bucket_idx] = try ctx.gpa.dupe(u8, zip_path);
+            }
+        };
+
+        var ctx: Ctx = .{
+            .gpa = gpa,
+            .io = io,
+            .task_cas = task_cas,
+            .opts = &opts,
+            .jobs = missed.items,
+            .bucket_zips = bucket_zips,
+            .next_idx = &next_idx,
+            .build_metrics = build_metrics,
+        };
+
+        if (workers <= 1) {
+            ctx.run();
+        } else {
+            const threads = try gpa.alloc(std.Thread, workers);
+            defer gpa.free(threads);
+            var spawned: usize = 0;
+            errdefer for (threads[0..spawned]) |t| t.join();
+            while (spawned < workers) : (spawned += 1) {
+                threads[spawned] = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+            }
+            for (threads[0..spawned]) |t| t.join();
+        }
+
+        for (missed.items) |j| {
+            if (j.failed) {
+                for (bucket_zips) |p| if (p.len > 0) gpa.free(p);
+                gpa.free(bucket_zips);
+                return null;
+            }
+        }
+    }
+
+    for (bucket_zips) |p| {
+        if (p.len == 0) {
+            for (bucket_zips) |bp| if (bp.len > 0) gpa.free(bp);
+            gpa.free(bucket_zips);
+            return null;
+        }
+    }
+    return bucket_zips;
+}
 
 pub const DexOptions = struct {
     java_path: []const u8,
@@ -17,6 +232,8 @@ pub const DexOptions = struct {
     input_jars_and_dirs: []const []const u8,
     /// Extra classpath `.jar`s passed via `--classpath` for desugaring when dexing a subset of inputs.
     classpath_jars: []const []const u8 = &.{},
+    /// Optional `META-INF/desugar/d8/desugar.json` for `coreLibraryDesugaring`.
+    desugared_lib_json: ?[]const u8 = null,
     output_dex_dir: []const u8,
     /// Optional `.zip` output path instead of writing `classes*.dex` into `output_dex_dir`.
     output_zip_path: ?[]const u8 = null,
@@ -33,12 +250,28 @@ pub const R8Options = struct {
     obfuscate: bool = true,
     input_jars_and_dirs: []const []const u8,
     proguard_files: []const []const u8 = &.{},
+    extra_lib_jars: []const []const u8 = &.{},
     android_resources_in: ?[]const u8 = null,
     android_resources_out: ?[]const u8 = null,
     pg_map_output: ?[]const u8 = null,
+    desugared_lib_json: ?[]const u8 = null,
+    desugared_lib_pg_conf_output: ?[]const u8 = null,
     /// A human-readable ART profile, and where R8 writes it renamed to match its output.
     art_profile: ?[2][]const u8 = null,
     thread_count: usize = 0,
+    output_dex_dir: []const u8,
+    scratch_dir: []const u8,
+    cwd: []const u8,
+};
+
+pub const L8Options = struct {
+    java_path: []const u8,
+    sdk: *const sdk_mod.AndroidSdk,
+    min_sdk: u32,
+    debug: bool = true,
+    desugared_lib_json: []const u8,
+    desugar_jars: []const []const u8,
+    pg_conf_path: ?[]const u8 = null,
     output_dex_dir: []const u8,
     scratch_dir: []const u8,
     cwd: []const u8,
@@ -155,6 +388,10 @@ pub fn compileToDex(
             try appendRawLineArg(&arg_buf, gpa, "--classpath");
             try appendRawLineArg(&arg_buf, gpa, cp_j);
         }
+    }
+    if (opts.desugared_lib_json) |dlj| {
+        try appendRawLineArg(&arg_buf, gpa, "--desugared-lib");
+        try appendRawLineArg(&arg_buf, gpa, dlj);
     }
     try appendRawLineArg(&arg_buf, gpa, "--output");
     try appendRawLineArg(&arg_buf, gpa, opts.output_zip_path orelse opts.output_dex_dir);
@@ -294,8 +531,41 @@ pub const default_android_proguard_rules =
     \\-dontwarn com.facebook.proguard.annotations.**
     \\-dontwarn androidx.window.extensions.**
     \\-dontwarn androidx.window.sidecar.**
+    \\-dontwarn androidx.camera.extensions.impl.**
     \\
 ;
+
+/// Extracts deduplicated `android:name` values from `<uses-library ...>` tags in a merged manifest.
+pub fn collectManifestUsesLibraries(a: Allocator, io: Io, merged_manifest_path: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+    const xml = fs_util.readFileAlloc(a, io, merged_manifest_path, 8 * 1024 * 1024) catch return out.items;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, xml, pos, "<uses-library")) |start| {
+        const after_tag = start + "<uses-library".len;
+        if (after_tag < xml.len and !std.ascii.isWhitespace(xml[after_tag]) and xml[after_tag] != '>' and xml[after_tag] != '/') {
+            pos = after_tag;
+            continue;
+        }
+        const tag_end = std.mem.indexOfScalarPos(u8, xml, after_tag, '>') orelse break;
+        const tag_body = xml[after_tag..tag_end];
+        pos = tag_end + 1;
+        const name_key = "android:name=";
+        const nk_pos = std.mem.indexOf(u8, tag_body, name_key) orelse continue;
+        var val_start = nk_pos + name_key.len;
+        while (val_start < tag_body.len and std.ascii.isWhitespace(tag_body[val_start])) : (val_start += 1) {}
+        if (val_start >= tag_body.len) continue;
+        const quote = tag_body[val_start];
+        if (quote != '"' and quote != '\'') continue;
+        val_start += 1;
+        const val_end = std.mem.indexOfScalarPos(u8, tag_body, val_start, quote) orelse continue;
+        const lib_name = std.mem.trim(u8, tag_body[val_start..val_end], " \t\r\n");
+        if (lib_name.len == 0 or seen.contains(lib_name)) continue;
+        try seen.put(lib_name, {});
+        try out.append(a, lib_name);
+    }
+    return out.items;
+}
 
 fn isJarProguardRulePath(fname: []const u8) bool {
     if (fname.len == 0 or std.mem.endsWith(u8, fname, "/")) return false;
@@ -384,6 +654,10 @@ pub fn formatR8Argfile(
 
     try appendRawLineArg(&arg_buf, gpa, "--lib");
     try appendRawLineArg(&arg_buf, gpa, opts.sdk.android_jar);
+    for (opts.extra_lib_jars) |extra_lib| {
+        try appendRawLineArg(&arg_buf, gpa, "--lib");
+        try appendRawLineArg(&arg_buf, gpa, extra_lib);
+    }
 
     try appendRawLineArg(&arg_buf, gpa, "--output");
     try appendRawLineArg(&arg_buf, gpa, opts.output_dex_dir);
@@ -404,6 +678,15 @@ pub fn formatR8Argfile(
     if (opts.pg_map_output) |map_p| {
         try appendRawLineArg(&arg_buf, gpa, "--pg-map-output");
         try appendRawLineArg(&arg_buf, gpa, map_p);
+    }
+
+    if (opts.desugared_lib_json) |dlj| {
+        try appendRawLineArg(&arg_buf, gpa, "--desugared-lib");
+        try appendRawLineArg(&arg_buf, gpa, dlj);
+        if (opts.desugared_lib_pg_conf_output) |pg_out| {
+            try appendRawLineArg(&arg_buf, gpa, "--desugared-lib-pg-conf-output");
+            try appendRawLineArg(&arg_buf, gpa, pg_out);
+        }
     }
 
     if (opts.android_resources_in) |res_in| {
@@ -533,6 +816,95 @@ pub fn shrinkAndCompileToDex(
     };
 }
 
+/// Finds and extracts `META-INF/desugar/d8/desugar.json` from resolved `coreLibraryDesugaring` JARs.
+pub fn extractDesugarConfigJson(
+    gpa: Allocator,
+    io: Io,
+    jar_paths: []const []const u8,
+    out_path: []const u8,
+) !?[]u8 {
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var read_buf: [16 * 1024]u8 = undefined;
+    for (jar_paths) |jar_p| {
+        if (!fs_util.fileExists(io, jar_p)) continue;
+        var f = fs_util.openFile(io, jar_p, .{}) catch continue;
+        defer f.close(io);
+        var rdr = f.reader(io, &read_buf);
+        var iter = std.zip.Iterator.init(&rdr) catch continue;
+        while (try iter.next()) |ent| {
+            const fname = ent.getFilename(&rdr, &name_buf, .{ .allow_backslashes = true }) catch continue;
+            if (!std.mem.eql(u8, fname, "META-INF/desugar/d8/desugar.json")) continue;
+            var buf_w: Io.Writer.Allocating = .init(gpa);
+            defer buf_w.deinit();
+            ent.extractTo(&rdr, &buf_w.writer) catch continue;
+            try fs_util.writeFileAtomic(gpa, io, out_path, buf_w.written());
+            return try gpa.dupe(u8, out_path);
+        }
+    }
+    return null;
+}
+
+/// Compiles `desugar_jdk_libs` runtime JARs into DEX via `com.android.tools.r8.L8`.
+pub fn compileDesugaredLibWithL8(
+    gpa: Allocator,
+    io: Io,
+    opts: L8Options,
+    build_metrics: ?*metrics.BuildMetrics,
+) !DexOutcome {
+    try fs_util.createDirPath(io, opts.output_dex_dir);
+    try fs_util.createDirPath(io, opts.scratch_dir);
+
+    var arg_buf: std.ArrayList(u8) = .empty;
+    defer arg_buf.deinit(gpa);
+    try appendRawLineArg(&arg_buf, gpa, if (opts.debug) "--debug" else "--release");
+    const min_s = try std.fmt.allocPrint(gpa, "{d}", .{opts.min_sdk});
+    defer gpa.free(min_s);
+    try appendRawLineArg(&arg_buf, gpa, "--min-api");
+    try appendRawLineArg(&arg_buf, gpa, min_s);
+    try appendRawLineArg(&arg_buf, gpa, "--lib");
+    try appendRawLineArg(&arg_buf, gpa, opts.sdk.android_jar);
+    try appendRawLineArg(&arg_buf, gpa, "--desugared-lib");
+    try appendRawLineArg(&arg_buf, gpa, opts.desugared_lib_json);
+    if (opts.pg_conf_path) |pg| {
+        if (fs_util.fileExists(io, pg)) {
+            try appendRawLineArg(&arg_buf, gpa, "--pg-conf");
+            try appendRawLineArg(&arg_buf, gpa, pg);
+        }
+    }
+    try appendRawLineArg(&arg_buf, gpa, "--output");
+    try appendRawLineArg(&arg_buf, gpa, opts.output_dex_dir);
+    for (opts.desugar_jars) |dj| {
+        if (fs_util.fileExists(io, dj)) try appendRawLineArg(&arg_buf, gpa, dj);
+    }
+
+    const argfile_path = try fs_util.path.join(gpa, &.{ opts.scratch_dir, "l8.args" });
+    defer gpa.free(argfile_path);
+    try fs_util.writeFileAtomic(gpa, io, argfile_path, arg_buf.items);
+    const at_arg = try std.fmt.allocPrint(gpa, "@{s}", .{argfile_path});
+    defer gpa.free(at_arg);
+
+    if (build_metrics) |m| m.recordProcessSpawn();
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{
+            opts.java_path,
+            "-Xmx2048m",
+            "-cp",
+            opts.sdk.d8_jar_path,
+            "com.android.tools.r8.L8",
+            at_arg,
+        },
+        .cwd = .{ .path = opts.cwd },
+    });
+    defer {
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+    }
+    fs_util.deleteTreeIfExists(io, opts.scratch_dir) catch {};
+    const combined = try java_tc.joinOutput(gpa, res.stdout, res.stderr);
+    if (!res.term.success()) return .{ .success = false, .output = combined };
+    return .{ .success = true, .output = combined, .dex_files = try collectDexFiles(gpa, io, opts.output_dex_dir) };
+}
+
 fn appendRawLineArg(buf: *std.ArrayList(u8), gpa: Allocator, arg: []const u8) !void {
     try buf.appendSlice(gpa, arg);
     try buf.append(gpa, '\n');
@@ -605,4 +977,138 @@ test "extractJarProguardRules extracts META-INF/proguard rules and formatR8Argfi
     try testing.expect(std.mem.indexOf(u8, args_text, "--pg-map-output\n/tmp/mapping.txt\n") != null);
     try testing.expect(std.mem.indexOf(u8, args_text, "--android-resources\n/tmp/proto.ap_\n/tmp/shrunk.proto.ap_\n") != null);
     try testing.expect(std.mem.indexOf(u8, args_text, "--pg-conf\n/tmp/default.pro\n") != null);
+}
+
+test "extractDesugarConfigJson extracts desugar.json and formatR8Argfile emits desugaring flags" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const jar_in = try fs_util.path.join(gpa, &.{ base, "ds_in" });
+    defer gpa.free(jar_in);
+    const cfg_rel = try fs_util.path.join(gpa, &.{ jar_in, "META-INF", "desugar", "d8", "desugar.json" });
+    defer gpa.free(cfg_rel);
+    try fs_util.writeFileAtomic(gpa, io, cfg_rel, "{\"configuration_format_version\":100}");
+    const jar_p = try fs_util.path.join(gpa, &.{ base, "desugar_jdk_libs_configuration.jar" });
+    defer gpa.free(jar_p);
+    try jar_writer.writeDeterministicJar(gpa, io, .{ .input_dirs = &.{jar_in}, .output_jar_path = jar_p });
+
+    const out_json = try fs_util.path.join(gpa, &.{ base, "desugar.json" });
+    defer gpa.free(out_json);
+    const found = (try extractDesugarConfigJson(gpa, io, &.{jar_p}, out_json)).?;
+    defer gpa.free(found);
+    const bytes = try fs_util.readFileAlloc(gpa, io, found, 4096);
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings("{\"configuration_format_version\":100}", bytes);
+
+    var fake_sdk: sdk_mod.AndroidSdk = .{
+        .gpa = gpa,
+        .sdk_root = try gpa.dupe(u8, "/sdk"),
+        .build_tools_version = try gpa.dupe(u8, "36.0.0"),
+        .build_tools_dir = try gpa.dupe(u8, "/sdk/build-tools/36.0.0"),
+        .compile_sdk = 36,
+        .android_jar = try gpa.dupe(u8, "/sdk/platforms/android-36/android.jar"),
+        .aapt2_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/aapt2"),
+        .d8_jar_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/lib/d8.jar"),
+        .apksigner_jar_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/lib/apksigner.jar"),
+        .zipalign_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/zipalign"),
+    };
+    defer fake_sdk.deinit();
+    const args_text = try formatR8Argfile(gpa, .{
+        .java_path = "/usr/bin/java",
+        .sdk = &fake_sdk,
+        .min_sdk = 21,
+        .desugared_lib_json = found,
+        .desugared_lib_pg_conf_output = "/tmp/ds-keep.pro",
+        .input_jars_and_dirs = &.{jar_p},
+        .output_dex_dir = "/tmp/dex",
+        .scratch_dir = "/tmp/s",
+        .cwd = "/tmp",
+    }, "/tmp/default.pro", &.{}, &.{jar_p});
+    defer gpa.free(args_text);
+    try testing.expect(std.mem.indexOf(u8, args_text, "--desugared-lib\n") != null);
+    try testing.expect(std.mem.indexOf(u8, args_text, "--desugared-lib-pg-conf-output\n/tmp/ds-keep.pro\n") != null);
+}
+
+test "bucketSizeForCount and computeDepBucketKey are deterministic and sensitive" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 1), bucketSizeForCount(1));
+    try testing.expectEqual(@as(usize, 1), bucketSizeForCount(16));
+    try testing.expectEqual(@as(usize, 16), bucketSizeForCount(17));
+    try testing.expectEqual(@as(usize, 16), bucketSizeForCount(160));
+
+    const sha_a: [64]u8 = @splat('a');
+    const sha_b: [64]u8 = @splat('b');
+    const sha_d: [64]u8 = @splat('d');
+    const k1 = computeDepBucketKey(24, 35, true, null, &.{.{ .jar_path = "a.jar", .sha256 = sha_a }});
+    const k2 = computeDepBucketKey(24, 35, true, null, &.{.{ .jar_path = "other_path.jar", .sha256 = sha_a }});
+    const k3 = computeDepBucketKey(24, 35, true, null, &.{.{ .jar_path = "a.jar", .sha256 = sha_b }});
+    const k4 = computeDepBucketKey(24, 35, false, null, &.{.{ .jar_path = "a.jar", .sha256 = sha_a }});
+    const k5 = computeDepBucketKey(24, 35, true, &sha_d, &.{.{ .jar_path = "a.jar", .sha256 = sha_a }});
+
+    try testing.expectEqualStrings(&k1, &k2);
+    try testing.expect(!std.mem.eql(u8, &k1, &k3));
+    try testing.expect(!std.mem.eql(u8, &k1, &k4));
+    try testing.expect(!std.mem.eql(u8, &k1, &k5));
+}
+
+test "collectManifestUsesLibraries handles multiline tags and formatR8Argfile emits extra --lib" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const mf_p = try fs_util.path.join(gpa, &.{ base, "AndroidManifest.xml" });
+    defer gpa.free(mf_p);
+    try fs_util.writeFileAtomic(gpa, io, mf_p,
+        \\<manifest package="com.demo">
+        \\  <application>
+        \\    <uses-library
+        \\        android:name="androidx.camera.extensions.impl"
+        \\        android:required="false" />
+        \\    <uses-library android:name='org.apache.http.legacy' android:required="false" />
+        \\    <uses-library android:name="androidx.camera.extensions.impl" android:required="false" />
+        \\  </application>
+        \\</manifest>
+    );
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const libs = try collectManifestUsesLibraries(arena.allocator(), io, mf_p);
+    try testing.expectEqual(@as(usize, 2), libs.len);
+    try testing.expectEqualStrings("androidx.camera.extensions.impl", libs[0]);
+    try testing.expectEqualStrings("org.apache.http.legacy", libs[1]);
+
+    var fake_sdk: sdk_mod.AndroidSdk = .{
+        .gpa = gpa,
+        .sdk_root = try gpa.dupe(u8, "/sdk"),
+        .build_tools_version = try gpa.dupe(u8, "36.0.0"),
+        .build_tools_dir = try gpa.dupe(u8, "/sdk/build-tools/36.0.0"),
+        .compile_sdk = 36,
+        .android_jar = try gpa.dupe(u8, "/sdk/platforms/android-36/android.jar"),
+        .aapt2_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/aapt2"),
+        .d8_jar_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/lib/d8.jar"),
+        .apksigner_jar_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/lib/apksigner.jar"),
+        .zipalign_path = try gpa.dupe(u8, "/sdk/build-tools/36.0.0/zipalign"),
+    };
+    defer fake_sdk.deinit();
+    const args_text = try formatR8Argfile(gpa, .{
+        .java_path = "/usr/bin/java",
+        .sdk = &fake_sdk,
+        .min_sdk = 24,
+        .input_jars_and_dirs = &.{"/tmp/in.jar"},
+        .extra_lib_jars = &.{"/sdk/platforms/android-36/optional/org.apache.http.legacy.jar"},
+        .output_dex_dir = "/tmp/dex",
+        .scratch_dir = "/tmp/s",
+        .cwd = "/tmp",
+    }, "/tmp/default.pro", &.{}, &.{"/tmp/in.jar"});
+    defer gpa.free(args_text);
+    try testing.expect(std.mem.indexOf(u8, args_text, "--lib\n/sdk/platforms/android-36/optional/org.apache.http.legacy.jar\n") != null);
 }

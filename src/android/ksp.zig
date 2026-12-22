@@ -16,6 +16,7 @@ pub const KspJob = struct {
     kotlin_version: []const u8 = "2.1.20",
     ksp_version: []const u8 = "2.1.20-1.0.31",
     processor_deps: []const model.ExternalDep,
+    extra_processor_jars: []const []const u8 = &.{},
     src_dirs: []const []const u8 = &.{},
     extra_sources: []const []const u8 = &.{},
     extra_java_roots: []const []const u8 = &.{},
@@ -145,7 +146,7 @@ pub fn runKspJob(
         try fs_util.createDirPath(io, d);
     }
 
-    if (src_files.items.len == 0 or job.processor_deps.len == 0) {
+    if (src_files.items.len == 0 or (job.processor_deps.len == 0 and job.extra_processor_jars.len == 0)) {
         return .{
             .gpa = gpa,
             .success = true,
@@ -243,6 +244,7 @@ pub fn runKspJob(
     defer ap_res.deinit();
 
     var ap_jars: std.ArrayList([]const u8) = .empty;
+    for (job.extra_processor_jars) |pj| try ap_jars.append(a, pj);
     for (ap_res.artifacts) |art| {
         if (std.mem.endsWith(u8, art.jar_path, ".jar")) {
             try ap_jars.append(a, try a.dupe(u8, art.jar_path));
@@ -357,20 +359,22 @@ fn runKsp2Job(
     }
 
     // 2. Resolve annotation processor classpath (e.g. androidx.room:room-compiler)
-    var ap_deps: std.ArrayList(model.ExternalDep) = .empty;
-    for (job.processor_deps) |pd| try ap_deps.append(a, pd);
-    try ap_deps.append(a, .{
-        .group = "com.google.devtools.ksp",
-        .artifact = "symbol-processing-api",
-        .version = job.ksp_version,
-    });
-    var ap_res = try res.resolve(ap_deps.items, repos);
-    defer ap_res.deinit();
-
     var ap_jars: std.ArrayList([]const u8) = .empty;
-    for (ap_res.artifacts) |art| {
-        if (std.mem.endsWith(u8, art.jar_path, ".jar")) {
-            try ap_jars.append(a, try a.dupe(u8, art.jar_path));
+    for (job.extra_processor_jars) |pj| try ap_jars.append(a, pj);
+    if (job.processor_deps.len > 0) {
+        var ap_deps: std.ArrayList(model.ExternalDep) = .empty;
+        for (job.processor_deps) |pd| try ap_deps.append(a, pd);
+        try ap_deps.append(a, .{
+            .group = "com.google.devtools.ksp",
+            .artifact = "symbol-processing-api",
+            .version = job.ksp_version,
+        });
+        var ap_res = try res.resolve(ap_deps.items, repos);
+        defer ap_res.deinit();
+        for (ap_res.artifacts) |art| {
+            if (std.mem.endsWith(u8, art.jar_path, ".jar")) {
+                try ap_jars.append(a, try a.dupe(u8, art.jar_path));
+            }
         }
     }
     if (ap_jars.items.len == 0) {

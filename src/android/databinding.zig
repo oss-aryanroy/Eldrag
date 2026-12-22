@@ -1,6 +1,5 @@
 //! Data binding, with Google's own tools: the layout step runs before aapt2, then the binding
-//! compiler runs as an annotation processor with the app's sources.
-//! ponytail: the app module only; a library with data binding needs `--use-gradle-bridge`.
+//! compiler runs as an annotation processor with the app or library's sources.
 
 const std = @import("std");
 const Io = std.Io;
@@ -40,16 +39,17 @@ const layout_step =
     \\    public static void main(String[] args) throws Exception {
     \\        String pkg = args[0];
     \\        File work = new File(args[1]);
+    \\        boolean isLib = Boolean.parseBoolean(args[2]);
     \\        File info = new File(work, "info"), log = new File(work, "log"), artifacts = new File(work, "artifacts");
     \\        for (File dir : new File[] {info, log, artifacts}) dir.mkdirs();
     \\        var writer = new DataBindingBuilder().createJavaFileWriter(new File(work, "java"));
-    \\        for (int i = 2; i < args.length; i += 2) {
+    \\        for (int i = 3; i < args.length; i += 2) {
     \\            var processor = new LayoutXmlProcessor(pkg, writer, file -> file, true);
     \\            processor.processResources(new LayoutXmlProcessor.ResourceInput(false, new File(args[i]), new File(args[i + 1])), false, true);
     \\            processor.writeLayoutInfoFiles(info);
     \\        }
     \\        var input = new LayoutInfoInput(new LayoutInfoInput.Args(new ArrayList<>(Arrays.asList(info.listFiles())), new ArrayList<>(),
-    \\            info, new ArrayList<>(), artifacts, log, pkg, false, null, true, false, true));
+    \\            info, new ArrayList<>(), artifacts, log, pkg, isLib, null, true, false, true));
     \\        new BaseDataBinder(input, (p, name) -> pkg).generateAll(writer);
     \\        Scope.assertNoError();
     \\    }
@@ -63,6 +63,8 @@ pub const Result = struct {
     java_dir: []const u8,
     /// What the layouts declared; the compiled app depends on it.
     info_dir: []const u8,
+    /// For library modules, where the compiler writes `data-binding/` artifacts consumed by the app.
+    aar_out_dir: []const u8,
     args: []const model.KeyValPair,
 };
 
@@ -72,8 +74,11 @@ pub const Options = struct {
     tool_jars: []const []const u8,
     package: []const u8,
     min_sdk: u32,
+    is_library: bool = false,
     res_dirs: []const []const u8,
     aar_dirs: []const []const u8,
+    /// Local library modules' `aar_out_dir`s carrying generated data-binding artifacts.
+    extra_dep_artifact_dirs: []const []const u8 = &.{},
     work_dir: []const u8,
 };
 
@@ -85,7 +90,7 @@ pub fn process(a: Allocator, gpa: Allocator, io: Io, opts: Options) !union(enum)
     try fs_util.writeFile(io, source, layout_step);
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ opts.java_path, "-cp", try std.mem.join(a, ":", opts.tool_jars), source, opts.package, work });
+    try argv.appendSlice(a, &.{ opts.java_path, "-cp", try std.mem.join(a, ":", opts.tool_jars), source, opts.package, work, if (opts.is_library) "true" else "false" });
     const res_out = try a.alloc([]const u8, opts.res_dirs.len);
     for (opts.res_dirs, res_out, 0..) |dir, *out, i| {
         out.* = try std.fmt.allocPrint(a, "{s}/res-{d}", .{ work, i });
@@ -105,6 +110,12 @@ pub fn process(a: Allocator, gpa: Allocator, io: Io, opts: Options) !union(enum)
         defer fs_util.freeStringList(gpa, files);
         for (files) |rel| try fs_util.copyFileCreatingParents(io, try fs_util.path.join(a, &.{ from, rel }), try fs_util.path.join(a, &.{ deps_dir, rel }));
     }
+    for (opts.extra_dep_artifact_dirs) |from| {
+        if (!fs_util.dirExists(io, from)) continue;
+        const files = try fs_util.collectFilesSorted(gpa, io, from, null);
+        defer fs_util.freeStringList(gpa, files);
+        for (files) |rel| try fs_util.copyFileCreatingParents(io, try fs_util.path.join(a, &.{ from, rel }), try fs_util.path.join(a, &.{ deps_dir, rel }));
+    }
 
     const java_dir = try fs_util.path.join(a, &.{ work, "java" });
     // The binding compiler starts from this marker.
@@ -117,16 +128,18 @@ pub fn process(a: Allocator, gpa: Allocator, io: Io, opts: Options) !union(enum)
     );
 
     const info_dir = try fs_util.path.join(a, &.{ work, "info" });
+    const aar_out_dir = try fs_util.path.join(a, &.{ work, "aar" });
+    try fs_util.createDirPath(io, aar_out_dir);
     var args: std.ArrayList(model.KeyValPair) = .empty;
     for ([_][2][]const u8{
-        .{ "artifactType", "APPLICATION" },
+        .{ "artifactType", if (opts.is_library) "LIBRARY" else "APPLICATION" },
         .{ "modulePackage", opts.package },
         .{ "minApi", try std.fmt.allocPrint(a, "{d}", .{opts.min_sdk}) },
         .{ "dependencyArtifactsDir", deps_dir },
         .{ "layoutInfoDir", info_dir },
         // Where the layout step left `<package>-binding_classes.json`, which fills the app's mapper.
         .{ "classLogDir", try fs_util.path.join(a, &.{ work, "artifacts" }) },
-        .{ "aarOutDir", try fs_util.path.join(a, &.{ work, "aar" }) },
+        .{ "aarOutDir", aar_out_dir },
         .{ "enableDebugLogs", "0" },
         .{ "printEncodedErrorLogs", "0" },
         .{ "isTestVariant", "0" },
@@ -135,5 +148,5 @@ pub fn process(a: Allocator, gpa: Allocator, io: Io, opts: Options) !union(enum)
     }) |kv| {
         try args.append(a, .{ .key = try std.fmt.allocPrint(a, "android.databinding.{s}", .{kv[0]}), .val = kv[1] });
     }
-    return .{ .ok = .{ .res_dirs = res_out, .java_dir = java_dir, .info_dir = info_dir, .args = args.items } };
+    return .{ .ok = .{ .res_dirs = res_out, .java_dir = java_dir, .info_dir = info_dir, .aar_out_dir = aar_out_dir, .args = args.items } };
 }
