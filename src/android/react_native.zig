@@ -21,6 +21,25 @@ pub const RnKspTarget = struct {
     job: ksp.KspJob,
 };
 
+pub const RnBundleSpec = struct {
+    rn_root: []const u8,
+    rn_version: []const u8,
+    node_bin: []const u8,
+    cli_js: []const u8,
+    entry_file: []const u8,
+    bundle_command: []const u8,
+    bundle_asset: []const u8,
+    rn_bundle_dir: []const u8,
+    rn_bundle_assets: []const u8,
+    rn_bundle_res: []const u8,
+    metro_out: []const u8,
+    final_bundle: []const u8,
+    hermesc_path: ?[]const u8 = null,
+    hermes_enabled: bool = true,
+    extra_packager_args: []const []const u8 = &.{},
+    hermes_flags: []const []const u8 = &.{},
+};
+
 pub const PreparedRnProject = struct {
     gpa: Allocator,
     arena: *std.heap.ArenaAllocator,
@@ -37,6 +56,7 @@ pub const PreparedRnProject = struct {
     extra_app_src_dirs: []const []const u8,
     extra_assets_dirs: []const []const u8 = &.{},
     extra_res_dirs: []const []const u8 = &.{},
+    pending_bundle: ?RnBundleSpec = null,
     extra_app_build_config: []const manifest_merger.BuildConfigField,
     manifest_placeholders: []const manifest_merger.KeyVal,
     exclude_native_libs: []const []const u8,
@@ -87,6 +107,21 @@ pub fn prepareRnProject(
     task_cas: ?*cas_mod.CacheStore,
     build_metrics: ?*metrics.BuildMetrics,
 ) !PreparedRnProject {
+    return prepareRnProjectWithOptions(gpa, io, rn_root, app, scratch_root, build_type, env_map, task_cas, build_metrics, false);
+}
+
+pub fn prepareRnProjectWithOptions(
+    gpa: Allocator,
+    io: Io,
+    rn_root: []const u8,
+    app: *const model.ProjectConfig,
+    scratch_root: []const u8,
+    build_type: []const u8,
+    env_map: ?*const std.process.Environ.Map,
+    task_cas: ?*cas_mod.CacheStore,
+    build_metrics: ?*metrics.BuildMetrics,
+    defer_bundle: bool,
+) !PreparedRnProject {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -100,7 +135,7 @@ pub fn prepareRnProject(
     parsePropertiesInto(a, io, gradlew_props_path, &root_props);
 
     const new_arch_enabled = if (root_props.get("newArchEnabled")) |v| std.ascii.eqlIgnoreCase(v, "true") else true;
-    const hermes_enabled = if (root_props.get("hermesEnabled")) |v| std.ascii.eqlIgnoreCase(v, "true") else true;
+    const hermes_enabled = app.android.react.hermes_enabled orelse (if (root_props.get("hermesEnabled")) |v| std.ascii.eqlIgnoreCase(v, "true") else true);
 
     const abis_csv = root_props.get("reactNativeArchitectures") orelse "armeabi-v7a,arm64-v8a,x86,x86_64";
     var abi_list: std.ArrayList([]const u8) = .empty;
@@ -141,39 +176,66 @@ pub fn prepareRnProject(
     const compile_sdk_str = root_ext.get("compileSdkVersion") orelse libs_versions.get("compileSdk") orelse app.android.compile_sdk orelse "36";
     const compile_sdk = std.fmt.parseInt(u32, compile_sdk_str, 10) catch 36;
 
-    // 2. Execute react-native config
+    // 2. Execute react-native config (cached in task_cas keyed by package manifests & lockfiles)
     const node_bin = try findNodeBinary(a, io, env_map);
     const cli_js = try fs_util.path.join(a, &.{ rn_pkg_dir, "cli.js" });
 
     progress.step(":rn:config");
     const t_cfg0 = Io.Clock.awake.now(io);
-    if (build_metrics) |m| m.recordProcessSpawn();
-    const cfg_proc = if (fs_util.fileExists(io, cli_js))
-        try std.process.run(gpa, io, .{
-            .argv = &.{ node_bin, cli_js, "config" },
-            .cwd = .{ .path = rn_root },
-        })
-    else
-        try std.process.run(gpa, io, .{
-            .argv = &.{ "npx", "--no-install", "react-native", "config" },
-            .cwd = .{ .path = rn_root },
-        });
-    defer {
-        gpa.free(cfg_proc.stdout);
-        gpa.free(cfg_proc.stderr);
-    }
-    const cfg_ms = t_cfg0.untilNow(io, .awake).toMilliseconds();
-    if (build_metrics) |m| m.recordTask(":rn:config", if (cfg_proc.term.success()) .executed else .failed, cfg_ms, null) catch {};
-    if (!cfg_proc.term.success()) {
-        return error.ReactNativeConfigFailed;
+    const cfg_cache_dir = try fs_util.path.join(a, &.{ scratch_root, "rn-config-cache" });
+    const cfg_cache_file = try fs_util.path.join(a, &.{ cfg_cache_dir, "config.json" });
+    var cfg_cache_key: ?[64]u8 = null;
+    var cfg_stdout_owned: ?[]u8 = null;
+    defer if (cfg_stdout_owned) |cs| gpa.free(cs);
+
+    if (task_cas) |tcas| {
+        const ck = try computeRnConfigKey(gpa, io, rn_root, rn_version);
+        cfg_cache_key = ck;
+        if (try task_cache.restoreDirAction(tcas, gpa, io, &ck, cfg_cache_dir)) {
+            if (fs_util.readFileAlloc(gpa, io, cfg_cache_file, 16 * 1024 * 1024) catch null) |cached_bytes| {
+                cfg_stdout_owned = cached_bytes;
+                if (build_metrics) |m| m.recordTask(":rn:config", .from_cache, t_cfg0.untilNow(io, .awake).toMilliseconds(), ck) catch {};
+            }
+        }
     }
 
-    const rn_deps = try parseRnConfigOutput(a, io, cfg_proc.stdout);
+    if (cfg_stdout_owned == null) {
+        if (build_metrics) |m| m.recordProcessSpawn();
+        const cfg_proc = if (fs_util.fileExists(io, cli_js))
+            try std.process.run(gpa, io, .{
+                .argv = &.{ node_bin, cli_js, "config" },
+                .cwd = .{ .path = rn_root },
+            })
+        else
+            try std.process.run(gpa, io, .{
+                .argv = &.{ "npx", "--no-install", "react-native", "config" },
+                .cwd = .{ .path = rn_root },
+            });
+        defer gpa.free(cfg_proc.stderr);
+        const cfg_ms = t_cfg0.untilNow(io, .awake).toMilliseconds();
+        if (build_metrics) |m| m.recordTask(":rn:config", if (cfg_proc.term.success()) .executed else .failed, cfg_ms, cfg_cache_key) catch {};
+        if (!cfg_proc.term.success()) {
+            gpa.free(cfg_proc.stdout);
+            return error.ReactNativeConfigFailed;
+        }
+        cfg_stdout_owned = cfg_proc.stdout;
+        if (task_cas) |tcas| {
+            if (cfg_cache_key) |ck| {
+                fs_util.writeFileAtomic(gpa, io, cfg_cache_file, cfg_proc.stdout) catch {};
+                task_cache.storeFilesAction(tcas, gpa, ":rn:config", &ck, &.{.{
+                    .rel_path = "config.json",
+                    .abs_path = cfg_cache_file,
+                }}) catch {};
+            }
+        }
+    }
 
-    // 3. Generate specs with @react-native/codegen into scratch in ONE Node process
+    const rn_deps = try parseRnConfigOutput(a, io, cfg_stdout_owned.?);
+
+    // 3. Generate specs with @react-native/codegen into scratch in ONE Node process (cached in task_cas)
     const codegen_root = try fs_util.path.join(a, &.{ scratch_root, "rn-codegen" });
     try fs_util.createDirPath(io, codegen_root);
-    try runBatchCodegen(gpa, a, io, node_bin, rn_root, rn_deps, codegen_root, build_metrics);
+    try runBatchCodegen(gpa, a, io, node_bin, rn_root, rn_version, rn_deps, codegen_root, task_cas, build_metrics);
 
     // 4. Generate autolinking Java & JNI sources inside <scratch>/rn-app-build
     const rn_app_build_dir = try fs_util.path.join(a, &.{ scratch_root, "rn-app-build" });
@@ -185,6 +247,7 @@ pub fn prepareRnProject(
     try emitPackageListJava(a, io, autolink_java_dir, rn_deps);
     try emitEntryPointJava(a, io, autolink_java_dir, app_pkg);
     try emitAutolinkingJni(a, io, autolink_jni_dir, rn_deps, codegen_root, shims_root);
+    _ = try discoverAndGenerateExpoModules(a, gpa, io, rn_root, autolink_java_dir);
 
     // 5. Read firebase.json (optional) & compute placeholders + FIREBASE_JSON_RAW
     const firebase_json_path = try fs_util.path.join(a, &.{ rn_root, "firebase.json" });
@@ -596,6 +659,7 @@ pub fn prepareRnProject(
     // Release JS + Hermes bytecode bundling (`assets/index.android.bundle` + Metro drawable resources)
     var extra_assets_dirs: std.ArrayList([]const u8) = .empty;
     var extra_res_dirs: std.ArrayList([]const u8) = .empty;
+    var pending_bundle: ?RnBundleSpec = null;
     if (std.ascii.eqlIgnoreCase(build_type, "release")) {
         const rn_bundle_dir = try fs_util.path.join(a, &.{ scratch_root, "rn-bundle" });
         const rn_bundle_assets = try fs_util.path.join(a, &.{ rn_bundle_dir, "assets" });
@@ -603,7 +667,7 @@ pub fn prepareRnProject(
         try fs_util.createDirPath(io, rn_bundle_assets);
         try fs_util.createDirPath(io, rn_bundle_res);
 
-        const entry_file: []const u8 = blk: {
+        const entry_file: []const u8 = app.android.react.entry_file orelse blk: {
             for ([_][]const u8{
                 "index.android.js",
                 "index.js",
@@ -634,123 +698,38 @@ pub fn prepareRnProject(
             break :blk null;
         } else null;
 
-        const final_bundle = try fs_util.path.join(a, &.{ rn_bundle_assets, "index.android.bundle" });
+        const bundle_asset = app.android.react.bundle_asset_name orelse "index.android.bundle";
+        const final_bundle = try fs_util.path.join(a, &.{ rn_bundle_assets, bundle_asset });
         const metro_out = if (hermesc_path != null)
-            try fs_util.path.join(a, &.{ rn_bundle_dir, "index.android.bundle.js" })
+            try fs_util.path.join(a, &.{ rn_bundle_dir, try std.fmt.allocPrint(a, "{s}.js", .{bundle_asset}) })
         else
             final_bundle;
 
-        progress.step(":rn:bundleJs");
-        const t_bun0 = Io.Clock.awake.now(io);
-        var bundle_cache_key: ?[64]u8 = null;
-        var bundle_cache_hit = false;
-        if (task_cas) |tcas| {
-            var bh = hash.Hasher.init();
-            bh.updateTag("rn:bundle:v1");
-            bh.updateStr(rn_version);
-            bh.updateStr(entry_file);
-            bh.updateInt(u8, if (hermes_enabled) 1 else 0);
-            if (hermesc_path) |hc| {
-                if (fs_util.statFile(io, hc)) |st| {
-                    bh.updateInt(u64, st.size);
-                } else |_| {}
-            }
-            const rn_skip_dirs = [_][]const u8{
-                "node_modules", "android", "ios",     ".git",
-                ".gradle",      ".expo",   "build",   "dist",
-                "coverage",     ".idea",   ".vscode", "Pods",
-                "vendor",
-            };
-            try task_cache.hashDirTreeFiltered(gpa, io, &bh, "rn_root", rn_root, null, &.{}, &rn_skip_dirs);
-            // Hash node_modules package lock/installed manifest markers if present
-            for ([_][]const u8{ "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "package.json" }) |lf| {
-                const lp = try fs_util.path.join(a, &.{ rn_root, lf });
-                task_cache.hashFileIfPresent(io, &bh, lf, lp);
-            }
-            const bk = bh.finalHex();
-            bundle_cache_key = bk;
+        const spec: RnBundleSpec = .{
+            .rn_root = rn_root,
+            .rn_version = rn_version,
+            .node_bin = node_bin,
+            .cli_js = cli_js,
+            .entry_file = entry_file,
+            .bundle_command = app.android.react.bundle_command orelse "bundle",
+            .bundle_asset = bundle_asset,
+            .rn_bundle_dir = rn_bundle_dir,
+            .rn_bundle_assets = rn_bundle_assets,
+            .rn_bundle_res = rn_bundle_res,
+            .metro_out = metro_out,
+            .final_bundle = final_bundle,
+            .hermesc_path = hermesc_path,
+            .hermes_enabled = hermes_enabled,
+            .extra_packager_args = app.android.react.extra_packager_args,
+            .hermes_flags = app.android.react.hermes_flags,
+        };
 
-            if (try task_cache.restoreDirAction(tcas, gpa, io, &bk, rn_bundle_dir)) {
-                bundle_cache_hit = true;
-                const hit_ms = t_bun0.untilNow(io, .awake).toMilliseconds();
-                if (build_metrics) |m| {
-                    m.recordTask(":rn:bundleJs", .from_cache, hit_ms, bk) catch {};
-                    if (hermesc_path != null) {
-                        m.recordTask(":rn:hermesCompile", .from_cache, 0, bk) catch {};
-                    }
-                }
-            }
-        }
-
-        if (!bundle_cache_hit) {
-            if (build_metrics) |m| m.recordProcessSpawn();
-            var bun_argv: std.ArrayList([]const u8) = .empty;
-            if (fs_util.fileExists(io, cli_js)) {
-                try bun_argv.appendSlice(a, &.{ node_bin, cli_js });
-            } else {
-                try bun_argv.appendSlice(a, &.{ "npx", "--no-install", "react-native" });
-            }
-            try bun_argv.appendSlice(a, &.{ "bundle", "--platform", "android", "--dev", "false" });
-            if (task_cas == null) {
-                try bun_argv.append(a, "--reset-cache");
-            }
-            try bun_argv.appendSlice(a, &.{
-                "--entry-file",    entry_file,
-                "--bundle-output", metro_out,
-                "--assets-dest",   rn_bundle_res,
-            });
-
-            const bundle_proc = try std.process.run(gpa, io, .{
-                .argv = bun_argv.items,
-                .cwd = .{ .path = rn_root },
-            });
-            defer {
-                gpa.free(bundle_proc.stdout);
-                gpa.free(bundle_proc.stderr);
-            }
-            if (build_metrics) |m| {
-                m.recordTask(":rn:bundleJs", if (bundle_proc.term.success()) .executed else .failed, t_bun0.untilNow(io, .awake).toMilliseconds(), bundle_cache_key) catch {};
-            }
-            if (!bundle_proc.term.success()) return error.ReactNativeBundleFailed;
-
-            if (hermesc_path) |hc| {
-                progress.step(":rn:hermesCompile");
-                const t_hm0 = Io.Clock.awake.now(io);
-                if (build_metrics) |m| m.recordProcessSpawn();
-                const h_proc = try std.process.run(gpa, io, .{
-                    .argv = &.{
-                        hc,
-                        "-emit-binary",
-                        "-max-diagnostic-width=80",
-                        "-out",
-                        final_bundle,
-                        "-O",
-                        "-w",
-                        metro_out,
-                    },
-                    .cwd = .{ .path = rn_root },
-                });
-                defer {
-                    gpa.free(h_proc.stdout);
-                    gpa.free(h_proc.stderr);
-                }
-                fs_util.deleteFileIfExists(io, metro_out) catch {};
-                if (build_metrics) |m| {
-                    m.recordTask(":rn:hermesCompile", if (h_proc.term.success()) .executed else .failed, t_hm0.untilNow(io, .awake).toMilliseconds(), bundle_cache_key) catch {};
-                }
-                if (!h_proc.term.success()) return error.HermesCompileFailed;
-            }
-
-            if (task_cas) |tcas| {
-                if (bundle_cache_key) |bk| {
-                    task_cache.storeDirAction(tcas, gpa, io, ":rn:bundleJs", &bk, rn_bundle_dir) catch {};
-                }
-            }
-        }
-
-        try extra_assets_dirs.append(a, rn_bundle_assets);
-        if (aar_mod.dirHasAnyFile(gpa, io, rn_bundle_res)) {
-            try extra_res_dirs.append(a, rn_bundle_res);
+        if (defer_bundle) {
+            pending_bundle = spec;
+        } else {
+            const has_res = try runRnBundle(gpa, io, spec, task_cas, build_metrics);
+            try extra_assets_dirs.append(a, rn_bundle_assets);
+            if (has_res) try extra_res_dirs.append(a, rn_bundle_res);
         }
     }
 
@@ -770,6 +749,7 @@ pub fn prepareRnProject(
         .extra_app_src_dirs = try a.dupe([]const u8, &.{autolink_java_dir}),
         .extra_assets_dirs = extra_assets_dirs.items,
         .extra_res_dirs = extra_res_dirs.items,
+        .pending_bundle = pending_bundle,
         .extra_app_build_config = app_bc_fields,
         .manifest_placeholders = placeholders,
         .exclude_native_libs = excludes,
@@ -778,6 +758,134 @@ pub fn prepareRnProject(
         .codegen_root = codegen_root,
         .autolink_jni_dir = autolink_jni_dir,
     };
+}
+
+/// Runs Metro JS bundling and optional Hermes bytecode compilation (with CAS caching).
+/// Safe to execute on a background thread while dependency resolution runs.
+/// Returns `true` when Metro produced drawable/raw resources in `spec.rn_bundle_res`.
+pub fn runRnBundle(
+    gpa: Allocator,
+    io: Io,
+    spec: RnBundleSpec,
+    task_cas: ?*cas_mod.CacheStore,
+    build_metrics: ?*metrics.BuildMetrics,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const t_bun0 = Io.Clock.awake.now(io);
+    var bundle_cache_key: ?[64]u8 = null;
+    var bundle_cache_hit = false;
+    if (task_cas) |tcas| {
+        var bh = hash.Hasher.init();
+        bh.updateTag("rn:bundle:v1");
+        bh.updateStr(spec.rn_version);
+        bh.updateStr(spec.entry_file);
+        bh.updateInt(u8, if (spec.hermes_enabled) 1 else 0);
+        if (spec.hermesc_path) |hc| {
+            if (fs_util.statFile(io, hc)) |st| {
+                bh.updateInt(u64, st.size);
+            } else |_| {}
+        }
+        const rn_skip_dirs = [_][]const u8{
+            "node_modules", "android", "ios",     ".git",
+            ".gradle",      ".expo",   "build",   "dist",
+            "coverage",     ".idea",   ".vscode", "Pods",
+            "vendor",
+        };
+        try task_cache.hashDirTreeFiltered(gpa, io, &bh, "rn_root", spec.rn_root, null, &.{}, &rn_skip_dirs);
+        for ([_][]const u8{ "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "package.json" }) |lf| {
+            const lp = try fs_util.path.join(a, &.{ spec.rn_root, lf });
+            task_cache.hashFileIfPresent(io, &bh, lf, lp);
+        }
+        const bk = bh.finalHex();
+        bundle_cache_key = bk;
+
+        if (try task_cache.restoreDirAction(tcas, gpa, io, &bk, spec.rn_bundle_dir)) {
+            bundle_cache_hit = true;
+            const hit_ms = t_bun0.untilNow(io, .awake).toMilliseconds();
+            if (build_metrics) |m| {
+                m.recordTask(":rn:bundleJs", .from_cache, hit_ms, bk) catch {};
+                if (spec.hermesc_path != null) {
+                    m.recordTask(":rn:hermesCompile", .from_cache, 0, bk) catch {};
+                }
+            }
+        }
+    }
+
+    if (!bundle_cache_hit) {
+        if (build_metrics) |m| m.recordProcessSpawn();
+        var bun_argv: std.ArrayList([]const u8) = .empty;
+        if (fs_util.fileExists(io, spec.cli_js)) {
+            try bun_argv.appendSlice(a, &.{ spec.node_bin, spec.cli_js });
+        } else {
+            try bun_argv.appendSlice(a, &.{ "npx", "--no-install", "react-native" });
+        }
+        try bun_argv.appendSlice(a, &.{ spec.bundle_command, "--platform", "android", "--dev", "false" });
+        if (task_cas == null) {
+            try bun_argv.append(a, "--reset-cache");
+        }
+        try bun_argv.appendSlice(a, &.{
+            "--entry-file",    spec.entry_file,
+            "--bundle-output", spec.metro_out,
+            "--assets-dest",   spec.rn_bundle_res,
+        });
+        for (spec.extra_packager_args) |epa| try bun_argv.append(a, epa);
+
+        const bundle_proc = try std.process.run(gpa, io, .{
+            .argv = bun_argv.items,
+            .cwd = .{ .path = spec.rn_root },
+        });
+        defer {
+            gpa.free(bundle_proc.stdout);
+            gpa.free(bundle_proc.stderr);
+        }
+        if (build_metrics) |m| {
+            m.recordTask(":rn:bundleJs", if (bundle_proc.term.success()) .executed else .failed, t_bun0.untilNow(io, .awake).toMilliseconds(), bundle_cache_key) catch {};
+        }
+        if (!bundle_proc.term.success()) return error.ReactNativeBundleFailed;
+
+        if (spec.hermesc_path) |hc| {
+            const t_hm0 = Io.Clock.awake.now(io);
+            if (build_metrics) |m| m.recordProcessSpawn();
+            var h_argv: std.ArrayList([]const u8) = .empty;
+            try h_argv.appendSlice(a, &.{
+                hc,
+                "-emit-binary",
+                "-max-diagnostic-width=80",
+                "-out",
+                spec.final_bundle,
+            });
+            if (spec.hermes_flags.len > 0) {
+                try h_argv.appendSlice(a, spec.hermes_flags);
+            } else {
+                try h_argv.appendSlice(a, &.{ "-O", "-w" });
+            }
+            try h_argv.append(a, spec.metro_out);
+            const h_proc = try std.process.run(gpa, io, .{
+                .argv = h_argv.items,
+                .cwd = .{ .path = spec.rn_root },
+            });
+            defer {
+                gpa.free(h_proc.stdout);
+                gpa.free(h_proc.stderr);
+            }
+            fs_util.deleteFileIfExists(io, spec.metro_out) catch {};
+            if (build_metrics) |m| {
+                m.recordTask(":rn:hermesCompile", if (h_proc.term.success()) .executed else .failed, t_hm0.untilNow(io, .awake).toMilliseconds(), bundle_cache_key) catch {};
+            }
+            if (!h_proc.term.success()) return error.HermesCompileFailed;
+        }
+
+        if (task_cas) |tcas| {
+            if (bundle_cache_key) |bk| {
+                task_cache.storeDirAction(tcas, gpa, io, ":rn:bundleJs", &bk, spec.rn_bundle_dir) catch {};
+            }
+        }
+    }
+
+    return aar_mod.dirHasAnyFile(gpa, io, spec.rn_bundle_res);
 }
 
 fn findNodeBinary(a: Allocator, io: Io, env_map: ?*const std.process.Environ.Map) ![]const u8 {
@@ -992,14 +1100,93 @@ fn jsonOptStr(a: Allocator, obj: std.json.ObjectMap, key: []const u8) ?[]const u
     };
 }
 
+fn computeRnConfigKey(gpa: Allocator, io: Io, rn_root: []const u8, rn_version: []const u8) ![64]u8 {
+    var h = hash.Hasher.init();
+    h.updateTag("rn:config:v1");
+    h.updateStr(rn_root);
+    h.updateStr(rn_version);
+
+    const has_lockfile = blk: {
+        var found = false;
+        for ([_][]const u8{
+            "package.json",
+            "react-native.config.js",
+            "react-native.config.cjs",
+            "android/gradle.properties",
+            "android/settings.gradle",
+            "android/settings.gradle.kts",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+        }) |rel| {
+            const p = try fs_util.path.join(gpa, &.{ rn_root, rel });
+            defer gpa.free(p);
+            if (std.mem.endsWith(u8, rel, "lock.json") or std.mem.endsWith(u8, rel, ".lock") or std.mem.endsWith(u8, rel, ".yaml")) {
+                if (fs_util.fileExists(io, p)) found = true;
+            }
+            task_cache.hashFileIfPresent(io, &h, rel, p);
+        }
+        break :blk found;
+    };
+
+    const nm_dir = try fs_util.path.join(gpa, &.{ rn_root, "node_modules" });
+    defer gpa.free(nm_dir);
+    if (fs_util.statFile(io, nm_dir)) |st| {
+        h.updateInt(i64, @intCast(std.math.clamp(st.mtime.toNanoseconds(), std.math.minInt(i64), std.math.maxInt(i64))));
+    } else |_| {
+        h.updateTag("<no-nm>");
+    }
+
+    if (!has_lockfile and fs_util.dirExists(io, nm_dir)) {
+        var names: std.ArrayList([]u8) = .empty;
+        defer fs_util.freeStringList(gpa, names.items);
+        var d = fs_util.openDir(io, nm_dir, .{ .iterate = true }) catch null;
+        if (d) |*dir| {
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |ent| {
+                if (ent.kind != .directory and ent.kind != .sym_link) continue;
+                if (ent.name.len > 0 and ent.name[0] == '.') continue;
+                if (ent.name[0] == '@') {
+                    const scope_p = try fs_util.path.join(gpa, &.{ nm_dir, ent.name });
+                    defer gpa.free(scope_p);
+                    var sd = fs_util.openDir(io, scope_p, .{ .iterate = true }) catch continue;
+                    defer sd.close(io);
+                    var sit = sd.iterate();
+                    while (sit.next(io) catch null) |sent| {
+                        if (sent.kind != .directory and sent.kind != .sym_link) continue;
+                        try names.append(gpa, try std.fmt.allocPrint(gpa, "{s}/{s}/package.json", .{ ent.name, sent.name }));
+                    }
+                } else {
+                    try names.append(gpa, try std.fmt.allocPrint(gpa, "{s}/package.json", .{ent.name}));
+                }
+            }
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, x: []u8, y: []u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (names.items) |rel_pkg| {
+            const full_pkg = try fs_util.path.join(gpa, &.{ nm_dir, rel_pkg });
+            defer gpa.free(full_pkg);
+            task_cache.hashFileIfPresent(io, &h, rel_pkg, full_pkg);
+        }
+    }
+
+    return h.finalHex();
+}
+
 fn runBatchCodegen(
     gpa: Allocator,
     a: Allocator,
     io: Io,
     node_bin: []const u8,
     rn_root: []const u8,
+    rn_version: []const u8,
     deps: []const RnDepEntry,
     codegen_root: []const u8,
+    task_cas: ?*cas_mod.CacheStore,
     build_metrics: ?*metrics.BuildMetrics,
 ) !void {
     const CodegenJobJson = struct {
@@ -1025,6 +1212,30 @@ fn runBatchCodegen(
     }
     if (targets.items.len == 0) return;
 
+    progress.step(":rn:codegen");
+    const t0 = Io.Clock.awake.now(io);
+    var cg_cache_key: ?[64]u8 = null;
+    if (task_cas) |tcas| {
+        var ch = hash.Hasher.init();
+        ch.updateTag("rn:codegen:v1");
+        ch.updateStr(rn_root);
+        ch.updateStr(rn_version);
+        const cg_exts = [_][]const u8{ ".js", ".ts", ".tsx", ".flow", ".json" };
+        const cg_skip = [_][]const u8{ "node_modules", ".git", "build" };
+        for (targets.items) |t| {
+            ch.updateStr(t.libraryName);
+            ch.updateStr(t.libraryType);
+            ch.updateStr(t.javaPackageName);
+            try task_cache.hashDirTreeFiltered(gpa, io, &ch, t.libraryName, t.jsSrcsDir, &cg_exts, &.{}, &cg_skip);
+        }
+        const ck = ch.finalHex();
+        cg_cache_key = ck;
+        if (try task_cache.restoreDirAction(tcas, gpa, io, &ck, codegen_root)) {
+            if (build_metrics) |m| m.recordTask(":rn:codegen", .from_cache, t0.untilNow(io, .awake).toMilliseconds(), ck) catch {};
+            return;
+        }
+    }
+
     const targets_json = try std.json.Stringify.valueAlloc(a, targets.items, .{});
     const rn_root_json = try std.json.Stringify.valueAlloc(a, rn_root, .{});
 
@@ -1049,8 +1260,6 @@ fn runBatchCodegen(
     const script_path = try fs_util.path.join(a, &.{ codegen_root, "run-codegen.cjs" });
     try fs_util.writeFileAtomic(gpa, io, script_path, script);
 
-    progress.step(":rn:codegen");
-    const t0 = Io.Clock.awake.now(io);
     if (build_metrics) |m| m.recordProcessSpawn();
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ node_bin, script_path },
@@ -1061,10 +1270,97 @@ fn runBatchCodegen(
         gpa.free(res.stderr);
     }
     const ms = t0.untilNow(io, .awake).toMilliseconds();
-    if (build_metrics) |m| m.recordTask(":rn:codegen", if (res.term.success()) .executed else .failed, ms, null) catch {};
+    if (build_metrics) |m| m.recordTask(":rn:codegen", if (res.term.success()) .executed else .failed, ms, cg_cache_key) catch {};
     if (!res.term.success()) {
         return error.ReactNativeCodegenFailed;
     }
+    fs_util.deleteFileIfExists(io, script_path) catch {};
+    if (task_cas) |tcas| {
+        if (cg_cache_key) |ck| {
+            task_cache.storeDirAction(tcas, gpa, io, ":rn:codegen", &ck, codegen_root) catch {};
+        }
+    }
+}
+
+/// Scans `node_modules/**/expo-module.config.json` (unscoped and `@scope/*`) and emits
+/// `expo/modules/ExpoModulesPackageList.java` containing all discovered Android module classes.
+pub fn discoverAndGenerateExpoModules(
+    a: Allocator,
+    gpa: Allocator,
+    io: Io,
+    rn_root: []const u8,
+    out_java_dir: []const u8,
+) ![]const []const u8 {
+    const nm_dir = try fs_util.path.join(a, &.{ rn_root, "node_modules" });
+    var classes: std.ArrayList([]const u8) = .empty;
+    var dir = Io.Dir.cwd().openDir(io, nm_dir, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+
+    var cand_dirs: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.kind != .directory) continue;
+        const p = try fs_util.path.join(a, &.{ nm_dir, ent.name });
+        if (ent.name.len > 0 and ent.name[0] == '@') {
+            var sdir = Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch continue;
+            defer sdir.close(io);
+            var sit = sdir.iterate();
+            while (sit.next(io) catch null) |sent| {
+                if (sent.kind != .directory) continue;
+                try cand_dirs.append(a, try fs_util.path.join(a, &.{ p, sent.name }));
+            }
+        } else {
+            try cand_dirs.append(a, p);
+        }
+    }
+    std.mem.sort([]const u8, cand_dirs.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+
+    for (cand_dirs.items) |pkg_dir| {
+        const cfg_p = try fs_util.path.join(a, &.{ pkg_dir, "expo-module.config.json" });
+        if (!fs_util.fileExists(io, cfg_p)) continue;
+        const raw = fs_util.readFileAlloc(a, io, cfg_p, 256 * 1024) catch continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
+        if (parsed.value != .object) continue;
+        const android_v = parsed.value.object.get("android") orelse continue;
+        if (android_v != .object) continue;
+        const mods_v = android_v.object.get("modules") orelse continue;
+        if (mods_v != .array) continue;
+        for (mods_v.array.items) |mv| {
+            if (mv == .string and mv.string.len > 0) try classes.append(a, try a.dupe(u8, mv.string));
+        }
+    }
+    if (classes.items.len == 0) return &.{};
+
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a,
+        \\package expo.modules;
+        \\import java.util.Arrays;
+        \\import java.util.Collections;
+        \\import java.util.List;
+        \\public class ExpoModulesPackageList {
+        \\  public static List<String> getModuleClassNames() {
+        \\    return Arrays.asList(
+        \\
+    );
+    for (classes.items, 0..) |cls, i| {
+        try src.print(a, "      \"{s}\"{s}\n", .{ cls, if (i + 1 < classes.items.len) "," else "" });
+    }
+    try src.appendSlice(a,
+        \\    );
+        \\  }
+        \\  public static List<Object> getPackageList() {
+        \\    return Collections.emptyList();
+        \\  }
+        \\}
+        \\
+    );
+    const pkg_dir = try fs_util.path.join(a, &.{ out_java_dir, "expo", "modules" });
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ pkg_dir, "ExpoModulesPackageList.java" }), src.items);
+    return classes.items;
 }
 
 pub fn emitPackageListJava(a: Allocator, io: Io, java_root: []const u8, deps: []const RnDepEntry) !void {
@@ -2724,4 +3020,61 @@ test "parsePrefabDecl and parseCmakeCppFlags handle Nitro module build.gradle" {
         }
     }
     try testing.expect(saw_admob_id);
+}
+
+test "computeRnConfigKey is deterministic and invalidates when package.json changes" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const pkg_p = try fs_util.path.join(gpa, &.{ base, "package.json" });
+    defer gpa.free(pkg_p);
+    try fs_util.writeFileAtomic(gpa, io, pkg_p, "{\"name\":\"rn-demo\",\"version\":\"1.0.0\"}\n");
+
+    const k1 = try computeRnConfigKey(gpa, io, base, "0.80.1");
+    const k2 = try computeRnConfigKey(gpa, io, base, "0.80.1");
+    try testing.expectEqualStrings(&k1, &k2);
+
+    try fs_util.writeFileAtomic(gpa, io, pkg_p, "{\"name\":\"rn-demo\",\"version\":\"1.0.1\",\"dependencies\":{\"x\":\"1.0\"}}\n");
+    const k3 = try computeRnConfigKey(gpa, io, base, "0.80.1");
+    try testing.expect(!std.mem.eql(u8, &k1, &k3));
+}
+
+test "discoverAndGenerateExpoModules scans unscoped and scoped expo-module.config.json" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try fs_util.writeFileAtomic(
+        gpa,
+        io,
+        try fs_util.path.join(a, &.{ base, "node_modules", "expo-camera", "expo-module.config.json" }),
+        "{\"platforms\":[\"android\"],\"android\":{\"modules\":[\"expo.modules.camera.CameraViewModule\"]}}\n",
+    );
+    try fs_util.writeFileAtomic(
+        gpa,
+        io,
+        try fs_util.path.join(a, &.{ base, "node_modules", "@acme", "expo-foo", "expo-module.config.json" }),
+        "{\"platforms\":[\"android\"],\"android\":{\"modules\":[\"com.acme.FooModule\"]}}\n",
+    );
+
+    const out_dir = try fs_util.path.join(a, &.{ base, "gen" });
+    const classes = try discoverAndGenerateExpoModules(a, gpa, io, base, out_dir);
+    try testing.expectEqual(@as(usize, 2), classes.len);
+    const java_src = try fs_util.readFileAlloc(a, io, try fs_util.path.join(a, &.{ out_dir, "expo", "modules", "ExpoModulesPackageList.java" }), 4096);
+    try testing.expect(std.mem.indexOf(u8, java_src, "com.acme.FooModule") != null);
+    try testing.expect(std.mem.indexOf(u8, java_src, "expo.modules.camera.CameraViewModule") != null);
 }
