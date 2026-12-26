@@ -10,19 +10,17 @@ const java_tc = @import("../toolchain/java.zig");
 
 pub const bundletool_version = "1.18.1";
 
-// Same as AGP: store .so files uncompressed and 16 KiB aligned in the APKs Play generates.
-const bundle_config =
-    \\{"optimizations":{"uncompressNativeLibraries":{"enabled":true,"alignment":"PAGE_ALIGNMENT_16K"}}}
-;
-
 pub const BuildBundleOptions = struct {
     java_path: []const u8,
     module_zip_path: []const u8,
+    extra_module_zips: []const []const u8 = &.{},
     output_aab_path: []const u8,
     /// R8 mapping.txt, embedded so Play can deobfuscate crash reports.
     mapping_path: ?[]const u8 = null,
     /// The directory holding `dexopt/baseline.prof{,m}`.
     profile_dir: ?[]const u8 = null,
+    bundle_cfg: model.BundleConfig = .{},
+    jni_use_legacy_packaging: ?bool = null,
     scratch_dir: []const u8,
     cas: ?*cas_mod.CacheStore,
     repos: []const model.RepoSpec,
@@ -30,10 +28,58 @@ pub const BuildBundleOptions = struct {
     offline: bool = false,
 };
 
+pub fn buildBundleConfigJson(gpa: Allocator, cfg: model.BundleConfig, jni_use_legacy: ?bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const uncompress = !(jni_use_legacy orelse false);
+    try out.print(
+        gpa,
+        "{{\"optimizations\":{{\"uncompressNativeLibraries\":{{\"enabled\":{s},\"alignment\":\"PAGE_ALIGNMENT_16K\"}}",
+        .{if (uncompress) "true" else "false"},
+    );
+    const dims = [_]struct { []const u8, ?bool }{
+        .{ "LANGUAGE", cfg.language_split },
+        .{ "SCREEN_DENSITY", cfg.density_split },
+        .{ "ABI", cfg.abi_split },
+        .{ "TEXTURE_COMPRESSION_FORMAT", cfg.texture_split },
+        .{ "DEVICE_TIER", cfg.device_tier_split },
+        .{ "COUNTRY_SET", cfg.country_set_split },
+    };
+    var has_dims = false;
+    for (dims) |d| if (d[1] != null) {
+        has_dims = true;
+    };
+    if (has_dims) {
+        try out.appendSlice(gpa, ",\"splitsConfig\":{\"splitDimension\":[");
+        var first = true;
+        for (dims) |d| {
+            if (d[1]) |enabled| {
+                if (!first) try out.append(gpa, ',');
+                first = false;
+                try out.print(gpa, "{{\"value\":\"{s}\",\"negate\":{s}}}", .{ d[0], if (!enabled) "true" else "false" });
+            }
+        }
+        try out.appendSlice(gpa, "]}");
+    }
+    if (cfg.store_archive) |sa| {
+        try out.print(gpa, ",\"storeArchive\":{{\"enabled\":{s}}}", .{if (sa) "true" else "false"});
+    }
+    try out.appendSlice(gpa, "}}");
+    return out.toOwnedSlice(gpa);
+}
+
 pub const Outcome = struct {
     success: bool,
     output: []u8,
 };
+
+pub fn formatModulesArg(a: Allocator, base_zip: []const u8, extra_zips: []const []const u8) ![]u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    try all.append(a, base_zip);
+    for (extra_zips) |ez| try all.append(a, ez);
+    const joined = try std.mem.join(a, ",", all.items);
+    return std.fmt.allocPrint(a, "--modules={s}", .{joined});
+}
 
 /// Fetches bundletool from Maven and turns a bundle module zip into an unsigned `.aab`.
 pub fn buildBundle(
@@ -67,7 +113,9 @@ pub fn buildBundle(
     const classpath = try std.mem.join(a, ":", jars.items);
 
     const config_path = try fs_util.path.join(a, &.{ opts.scratch_dir, "BundleConfig.json" });
-    try fs_util.writeFileAtomic(gpa, io, config_path, bundle_config);
+    const config_json = try buildBundleConfigJson(gpa, opts.bundle_cfg, opts.jni_use_legacy_packaging);
+    defer gpa.free(config_json);
+    try fs_util.writeFileAtomic(gpa, io, config_path, config_json);
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(a, &.{
@@ -77,7 +125,7 @@ pub fn buildBundle(
         "com.android.tools.build.bundletool.BundleToolMain",
         "build-bundle",
         "--overwrite",
-        try std.fmt.allocPrint(a, "--modules={s}", .{opts.module_zip_path}),
+        try formatModulesArg(a, opts.module_zip_path, opts.extra_module_zips),
         try std.fmt.allocPrint(a, "--output={s}", .{opts.output_aab_path}),
         try std.fmt.allocPrint(a, "--config={s}", .{config_path}),
     });
@@ -103,4 +151,29 @@ pub fn buildBundle(
         .success = proc.term.success(),
         .output = try java_tc.joinOutput(gpa, proc.stdout, proc.stderr),
     };
+}
+
+test "buildBundleConfigJson honors split dimensions, storeArchive, and jni legacy packaging" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const js = try buildBundleConfigJson(gpa, .{
+        .language_split = false,
+        .density_split = true,
+        .abi_split = true,
+        .store_archive = true,
+    }, true);
+    defer gpa.free(js);
+    try testing.expect(std.mem.indexOf(u8, js, "\"uncompressNativeLibraries\":{\"enabled\":false,\"alignment\":\"PAGE_ALIGNMENT_16K\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, js, "{\"value\":\"LANGUAGE\",\"negate\":true}") != null);
+    try testing.expect(std.mem.indexOf(u8, js, "{\"value\":\"SCREEN_DENSITY\",\"negate\":false}") != null);
+    try testing.expect(std.mem.indexOf(u8, js, "{\"value\":\"ABI\",\"negate\":false}") != null);
+    try testing.expect(std.mem.indexOf(u8, js, "\"storeArchive\":{\"enabled\":true}") != null);
+}
+
+test "formatModulesArg joins base and extra module zips with commas" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try formatModulesArg(arena.allocator(), "/b/base.zip", &.{ "/b/feat.zip", "/b/pack.zip" });
+    try testing.expectEqualStrings("--modules=/b/base.zip,/b/feat.zip,/b/pack.zip", s);
 }

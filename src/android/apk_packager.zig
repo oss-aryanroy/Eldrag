@@ -26,62 +26,29 @@ pub const PackageApkOptions = struct {
     output_unsigned_apk_path: []const u8,
     compress_dex: bool = true,
     compress_assets: bool = true,
+    compress_native_libs: bool = false,
     release_compression: bool = false,
     /// Lay entries out as a bundletool base module (for `.aab`) instead of an APK.
     /// `ap_path` must then hold proto-format resources.
     bundle_module: bool = false,
     /// `packaging { excludes }`: Ant-style patterns over archive paths; matches are left out.
     excludes: []const []const u8 = &.{},
+    /// `packaging { resources.merges }`: Ant-style patterns concatenated across jars/dirs.
+    merges: []const []const u8 = &.{},
+    /// `androidResources { noCompress }`: extensions stored uncompressed in assets/res.
+    no_compress_exts: []const []const u8 = &.{},
 };
 
-/// Ant-style match as Gradle's packaging patterns use it: `*` and `?` stay inside one path
-/// segment, `**` spans any number of them, `{a,b}` is a choice and a leading `/` is ignored.
-pub fn antMatch(pattern: []const u8, path: []const u8) bool {
-    const pat = std.mem.trimStart(u8, pattern, "/");
-    const target = std.mem.trimStart(u8, path, "/");
-    if (std.mem.indexOfScalar(u8, pat, '{')) |open| {
-        if (std.mem.indexOfScalarPos(u8, pat, open, '}')) |close| {
-            var alts = std.mem.splitScalar(u8, pat[open + 1 .. close], ',');
-            while (alts.next()) |alt| {
-                var buf: [std.fs.max_path_bytes]u8 = undefined;
-                const expanded = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pat[0..open], alt, pat[close + 1 ..] }) catch continue;
-                if (antMatch(expanded, target)) return true;
-            }
-            return false;
-        }
-    }
-    return matchSegments(pat, target);
-}
-
-fn matchSegments(pat: []const u8, path: []const u8) bool {
-    if (std.mem.startsWith(u8, pat, "**")) {
-        const rest = if (pat.len > 2 and pat[2] == '/') pat[3..] else pat[2..];
-        if (rest.len == 0) return true;
-        var tail = path;
-        while (true) {
-            if (matchSegments(rest, tail)) return true;
-            const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return false;
-            tail = tail[slash + 1 ..];
-        }
-    }
-    const ps = std.mem.indexOfScalar(u8, pat, '/');
-    const ts = std.mem.indexOfScalar(u8, path, '/');
-    if (!matchSegment(pat[0 .. ps orelse pat.len], path[0 .. ts orelse path.len])) return false;
-    if (ps == null or ts == null) return ps == null and ts == null;
-    return matchSegments(pat[ps.? + 1 ..], path[ts.? + 1 ..]);
-}
-
-fn matchSegment(pat: []const u8, text: []const u8) bool {
-    if (pat.len == 0) return text.len == 0;
-    return switch (pat[0]) {
-        '*' => matchSegment(pat[1..], text) or (text.len > 0 and matchSegment(pat, text[1..])),
-        '?' => text.len > 0 and matchSegment(pat[1..], text[1..]),
-        else => text.len > 0 and pat[0] == text[0] and matchSegment(pat[1..], text[1..]),
-    };
-}
+pub const antMatch = fs_util.antMatch;
 
 pub fn isExcluded(excludes: []const []const u8, archive_path: []const u8) bool {
     for (excludes) |ex| if (antMatch(ex, archive_path)) return true;
+    return false;
+}
+
+pub fn shouldMergeResource(merges: []const []const u8, rel_path: []const u8) bool {
+    if (std.mem.startsWith(u8, rel_path, "META-INF/services/")) return true;
+    for (merges) |pat| if (antMatch(pat, rel_path)) return true;
     return false;
 }
 
@@ -96,6 +63,10 @@ pub const SignApkOptions = struct {
     key_alias: ?[]const u8 = null,
     ks_pass_spec: ?[]const u8 = null,
     key_pass_spec: ?[]const u8 = null,
+    enable_v1: ?bool = null,
+    enable_v2: ?bool = null,
+    enable_v3: ?bool = null,
+    enable_v4: ?bool = null,
     /// Environment for the signer, when an `env:` password spec points into one made for it.
     environ_map: ?*const std.process.Environ.Map = null,
     scratch_dir: []const u8,
@@ -139,6 +110,7 @@ const ZipStreamWriter = struct {
     seen: std.StringHashMap(void),
     cd_records: std.ArrayList(CdRecord) = .empty,
     excludes: []const []const u8 = &.{},
+    merges: []const []const u8 = &.{},
 
     fn init(gpa: Allocator, io: Io, out_path: []const u8, out_buf: []u8) !ZipStreamWriter {
         if (fs_util.path.dirname(out_path)) |parent| {
@@ -379,7 +351,7 @@ const ZipStreamWriter = struct {
 
             if (skip_non_runtime_jar) {
                 if (shouldSkipJarEntry(fname)) continue;
-                if (std.mem.startsWith(u8, fname, "META-INF/services/")) {
+                if (shouldMergeResource(self.merges, fname)) {
                     var extracted: Io.Writer.Allocating = .init(self.gpa);
                     defer extracted.deinit();
                     try entry.extractTo(&reader, &extracted.writer);
@@ -478,6 +450,7 @@ pub fn packageAlignedApk(
     var zw = try ZipStreamWriter.init(gpa, io, opts.output_unsigned_apk_path, &out_buf);
     defer zw.deinit();
     zw.excludes = opts.excludes;
+    zw.merges = opts.merges;
 
     var services = std.StringHashMap(std.ArrayList(u8)).init(gpa);
     defer {
@@ -506,9 +479,13 @@ pub fn packageAlignedApk(
         }
     }
 
-    // 3. Stream native .so libraries (16 KiB aligned for Android 15+ 16KB page compatibility, STORE)
+    // 3. Stream native .so libraries (16 KiB aligned STORE by default; DEFLATE when jniLibs.useLegacyPackaging=true)
     for (opts.native_libs) |nl| {
-        try zw.writeStoredFile(nl.archive_path, nl.file_path, 16384);
+        if (opts.compress_native_libs) {
+            try zw.writeDeflatedOrStoredFile(nl.archive_path, nl.file_path, 4, opts.release_compression);
+        } else {
+            try zw.writeStoredFile(nl.archive_path, nl.file_path, 16384);
+        }
     }
 
     // 4. Stream assets (app dirs first so higher priority wins)
@@ -520,7 +497,7 @@ pub fn packageAlignedApk(
             defer gpa.free(src);
             const arc = try std.fmt.allocPrint(gpa, "assets/{s}", .{rel});
             defer gpa.free(arc);
-            if (opts.compress_assets and !isAlreadyCompressedAsset(arc)) {
+            if (opts.compress_assets and !isAlreadyCompressedAsset(arc) and !matchesNoCompress(opts.no_compress_exts, arc)) {
                 try zw.writeDeflatedOrStoredFile(arc, src, 4, opts.release_compression);
             } else {
                 try zw.writeStoredFile(arc, src, 4);
@@ -538,7 +515,7 @@ pub fn packageAlignedApk(
             if (std.mem.indexOfScalar(u8, rel, '/') == null and std.mem.endsWith(u8, rel, ".dex")) continue;
             const src = try fs_util.path.join(gpa, &.{ dir, rel });
             defer gpa.free(src);
-            if (std.mem.startsWith(u8, rel, "META-INF/services/")) {
+            if (shouldMergeResource(opts.merges, rel)) {
                 const text = try fs_util.readFileAlloc(gpa, io, src, 4 * 1024 * 1024);
                 defer gpa.free(text);
                 try ZipStreamWriter.addService(gpa, &services, rel, text);
@@ -655,15 +632,15 @@ pub fn signApk(
     const key_alias = opts.key_alias orelse "androiddebugkey";
 
     var jarsigner_argv: [10][]const u8 = undefined;
+    var sign_argv: std.ArrayList([]const u8) = .empty;
+    defer sign_argv.deinit(gpa);
     if (opts.jarsigner_path) |jarsigner| {
         const store = passArg("-storepass", ks_pass);
         const key = passArg("-keypass", key_pass);
         jarsigner_argv = .{ jarsigner, "-keystore", ks_path, store[0], store[1], key[0], key[1], "-signedjar", opts.final_apk_path, opts.unsigned_apk_path };
-    }
-
-    if (build_metrics) |m| m.recordProcessSpawn();
-    const res = try std.process.run(gpa, io, .{
-        .argv = if (opts.jarsigner_path != null) &(jarsigner_argv ++ .{key_alias}) else &.{
+        try sign_argv.appendSlice(gpa, &(jarsigner_argv ++ .{key_alias}));
+    } else {
+        try sign_argv.appendSlice(gpa, &.{
             opts.java_path,
             "-cp",
             opts.sdk.apksigner_jar_path,
@@ -679,10 +656,17 @@ pub fn signApk(
             key_alias,
             "--min-sdk-version",
             min_s,
-            "--out",
-            opts.final_apk_path,
-            opts.unsigned_apk_path,
-        },
+        });
+        if (opts.enable_v1) |v| try sign_argv.appendSlice(gpa, &.{ "--v1-signing-enabled", if (v) "true" else "false" });
+        if (opts.enable_v2) |v| try sign_argv.appendSlice(gpa, &.{ "--v2-signing-enabled", if (v) "true" else "false" });
+        if (opts.enable_v3) |v| try sign_argv.appendSlice(gpa, &.{ "--v3-signing-enabled", if (v) "true" else "false" });
+        if (opts.enable_v4) |v| try sign_argv.appendSlice(gpa, &.{ "--v4-signing-enabled", if (v) "true" else "false" });
+        try sign_argv.appendSlice(gpa, &.{ "--out", opts.final_apk_path, opts.unsigned_apk_path });
+    }
+
+    if (build_metrics) |m| m.recordProcessSpawn();
+    const res = try std.process.run(gpa, io, .{
+        .argv = sign_argv.items,
         .environ_map = opts.environ_map,
     });
     defer {
@@ -701,6 +685,17 @@ fn passArg(comptime flag: []const u8, spec: []const u8) [2][]const u8 {
     if (std.mem.startsWith(u8, spec, "env:")) return .{ flag ++ ":env", spec[4..] };
     if (std.mem.startsWith(u8, spec, "file:")) return .{ flag ++ ":file", spec[5..] };
     return .{ flag, if (std.mem.startsWith(u8, spec, "pass:")) spec[5..] else spec };
+}
+
+fn matchesNoCompress(exts: []const []const u8, archive_path: []const u8) bool {
+    const base = fs_util.path.basename(archive_path);
+    for (exts) |raw| {
+        const e = std.mem.trimStart(u8, raw, ".");
+        if (e.len == 0) continue;
+        if (base.len > e.len and base[base.len - e.len - 1] == '.' and std.ascii.eqlIgnoreCase(base[base.len - e.len ..], e)) return true;
+        if (std.ascii.eqlIgnoreCase(base, e)) return true;
+    }
+    return false;
 }
 
 fn isAlreadyCompressedAsset(archive_path: []const u8) bool {
@@ -1049,4 +1044,77 @@ test "packaging patterns follow Ant rules" {
     try t.expect(antMatch("META-INF/LICENSE*", "META-INF/LICENSE.md"));
     try t.expect(antMatch("**/*.kotlin_module", "META-INF/x.kotlin_module"));
     try t.expect(!antMatch("**/*.kotlin_module", "META-INF/x.txt"));
+}
+
+test "packaging.merges concatenates matching resources, no_compress_exts stores assets, and compress_native_libs deflates .so" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const jar_writer = @import("../toolchain/jar_writer.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ap_dir = try fs_util.path.join(a, &.{ base, "ap" });
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ ap_dir, "AndroidManifest.xml" }), "BIN");
+    const ap = try fs_util.path.join(a, &.{ base, "r.ap_" });
+    try jar_writer.writeDeterministicJar(gpa, io, .{ .input_dirs = &.{ap_dir}, .output_jar_path = ap });
+
+    const r1 = try fs_util.path.join(a, &.{ base, "r1" });
+    const r2 = try fs_util.path.join(a, &.{ base, "r2" });
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ r1, "META-INF", "custom.list" }), "alpha");
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ r2, "META-INF", "custom.list" }), "beta");
+
+    const assets = try fs_util.path.join(a, &.{ base, "assets" });
+    try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ assets, "model.bin" }), "AAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    const so_p = try fs_util.path.join(a, &.{ base, "libx.so" });
+    var so_buf: [1028]u8 = @splat('0');
+    @memcpy(so_buf[0..4], "\x7fELF");
+    try fs_util.writeFileAtomic(gpa, io, so_p, &so_buf);
+
+    const out = try fs_util.path.join(a, &.{ base, "out.apk" });
+    try packageAlignedApk(gpa, io, .{
+        .ap_path = ap,
+        .dex_files = &.{},
+        .native_libs = &.{.{ .archive_path = "lib/arm64-v8a/libx.so", .file_path = so_p }},
+        .assets_dirs = &.{.{ .dir_path = assets }},
+        .resource_dirs = &.{ r1, r2 },
+        .compress_assets = true,
+        .compress_native_libs = true,
+        .merges = &.{"META-INF/custom.list"},
+        .no_compress_exts = &.{"bin"},
+        .output_unsigned_apk_path = out,
+    });
+
+    var f = try fs_util.openFile(io, out, .{});
+    defer f.close(io);
+    var rbuf: [8192]u8 = undefined;
+    var rdr = f.reader(io, &rbuf);
+    var iter = try std.zip.Iterator.init(&rdr);
+    var nbuf: [256]u8 = undefined;
+    var saw_merged = false;
+    var saw_bin_stored = false;
+    var saw_so_deflated = false;
+    while (try iter.next()) |ent| {
+        const fnm = try ent.getFilename(&rdr, &nbuf, .{});
+        if (std.mem.eql(u8, fnm, "META-INF/custom.list")) {
+            var w: Io.Writer.Allocating = .init(gpa);
+            defer w.deinit();
+            try ent.extractTo(&rdr, &w.writer);
+            try testing.expectEqualStrings("alpha\nbeta\n", w.written());
+            saw_merged = true;
+        } else if (std.mem.eql(u8, fnm, "assets/model.bin")) {
+            try testing.expectEqual(std.zip.CompressionMethod.store, ent.compression_method);
+            saw_bin_stored = true;
+        } else if (std.mem.eql(u8, fnm, "lib/arm64-v8a/libx.so")) {
+            try testing.expectEqual(std.zip.CompressionMethod.deflate, ent.compression_method);
+            saw_so_deflated = true;
+        }
+    }
+    try testing.expect(saw_merged and saw_bin_stored and saw_so_deflated);
 }
