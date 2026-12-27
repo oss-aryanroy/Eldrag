@@ -7,6 +7,7 @@ const hash = @import("../hash.zig");
 const metrics = @import("../metrics.zig");
 const cas_mod = @import("../cache/cas.zig");
 const model = @import("../model/build_model.zig");
+const manifest_mod = @import("../model/manifest.zig");
 const resolver_mod = @import("../deps/resolver.zig");
 const iface = @import("../toolchain/interface.zig");
 const java_tc = @import("../toolchain/java.zig");
@@ -18,6 +19,8 @@ pub const manifest_merger = @import("manifest_merger.zig");
 pub const resources = @import("resources.zig");
 pub const prefab = @import("prefab.zig");
 pub const ndk_cmake = @import("ndk_cmake.zig");
+const plugins_mod = @import("plugins.zig");
+pub const sqldelight_mod = @import("sqldelight.zig");
 pub const ksp = @import("ksp.zig");
 pub const react_native = @import("react_native.zig");
 pub const dex = @import("dex.zig");
@@ -90,6 +93,8 @@ pub const NativeAndroidBuildOptions = struct {
     device_test: bool = false,
     /// Compile, then run the SDK's `lint` instead of packaging.
     lint: bool = false,
+    /// Reuse a warm idle-timeout Kotlin compiler worker JVM when `storage_mode == .persistent_cas`.
+    use_kotlin_worker: bool = false,
 };
 
 pub const NativeAndroidBuildResult = struct {
@@ -111,6 +116,26 @@ fn processorDeps(a: Allocator, p: *const model.ProjectConfig, scope: model.DepSc
     var out: std.ArrayList(model.ExternalDep) = .empty;
     for (p.dependencies.items) |d| {
         if (d.scope == scope and d.target == .external) try out.append(a, d.target.external);
+    }
+    return out.items;
+}
+
+fn processorProjectPaths(a: Allocator, p: *const model.ProjectConfig, scope: model.DepScope) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (p.dependencies.items) |d| {
+        if (d.scope == scope and d.target == .project) try out.append(a, d.target.project);
+    }
+    return out.items;
+}
+
+fn resolveProcessorProjectJars(
+    a: Allocator,
+    mod_jar_by_path: *const std.StringHashMap([]const u8),
+    paths: []const []const u8,
+) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (paths) |pp| {
+        if (mod_jar_by_path.get(pp)) |jp| try appendUniqueStr(a, &out, jp);
     }
     return out.items;
 }
@@ -154,6 +179,12 @@ const Processing = struct {
     args: []const manifest_merger.KeyVal = &.{},
     plugin_jars: []const []const u8 = &.{},
     plugin_options: []const []const u8 = &.{},
+    opt_in: []const []const u8 = &.{},
+    free_compiler_args: []const []const u8 = &.{},
+    language_version: ?[]const u8 = null,
+    api_version: ?[]const u8 = null,
+    all_warnings_as_errors: bool = false,
+    explicit_api_mode: ?[]const u8 = null,
 };
 
 fn expandArgs(a: Allocator, args: []const model.KeyValPair, project_dir: []const u8, root_dir: []const u8) ![]const manifest_merger.KeyVal {
@@ -204,6 +235,22 @@ fn buildConfigFields(a: Allocator, entries: []const model.BuildConfigEntry) ![]c
     const out = try a.alloc(manifest_merger.BuildConfigField, entries.len);
     for (entries, out) |e, *slot| slot.* = .{ .type_name = e.type_name, .name = e.name, .value_expr = e.value_expr };
     return out;
+}
+
+fn visitNormalProject(
+    a: Allocator,
+    ws: *const model.WorkspaceConfig,
+    p: *const model.ProjectConfig,
+    v: variant_mod.Variant,
+    seen: *std.StringHashMap(void),
+) !void {
+    if ((try seen.getOrPut(p.path)).found_existing) return;
+    for (p.dependencies.items) |d| {
+        if (d.target != .project or d.scope.isTest() or d.scope == .baseline_profile or d.scope == .ksp or d.scope == .kapt or d.scope == .annotation_processor or !wantsDep(v, d)) continue;
+        for (ws.projects.items) |*dep| {
+            if (std.mem.eql(u8, dep.path, d.target.project)) try visitNormalProject(a, ws, dep, v, seen);
+        }
+    }
 }
 
 fn visitProject(
@@ -427,13 +474,22 @@ fn wantsDep(v: variant_mod.Variant, d: model.DependencyDecl) bool {
     };
 }
 
-fn appSourceDirs(a: Allocator, app_dir: []const u8, source_sets: []const []const u8) ![]const []const u8 {
+fn appSourceDirsWithOverrides(a: Allocator, app_dir: []const u8, source_sets: []const []const u8, overrides: []const model.SourceSetOverride) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (0..source_sets.len + 1) |i| {
         const set = if (i == 0) "main" else source_sets[i - 1];
         for ([_][]const u8{ "java", "kotlin" }) |lang| try out.append(a, try fs_util.path.join(a, &.{ app_dir, "src", set, lang }));
+        for (overrides) |ov| {
+            if (!std.mem.eql(u8, ov.name, set)) continue;
+            for (ov.java_dirs) |d| try out.append(a, try fs_util.resolvePath(a, app_dir, d));
+            for (ov.kotlin_dirs) |d| try out.append(a, try fs_util.resolvePath(a, app_dir, d));
+        }
     }
     return out.items;
+}
+
+fn appSourceDirs(a: Allocator, app_dir: []const u8, source_sets: []const []const u8) ![]const []const u8 {
+    return appSourceDirsWithOverrides(a, app_dir, source_sets, &.{});
 }
 
 /// Gradle's layout: `apk/free/debug/app-free-debug.apk`, `bundle/freeDebug/app-free-debug.aab`.
@@ -484,15 +540,6 @@ pub fn buildAndroidWorkspace(
     var scratch = try ephemeral.ScratchSpace.init(gpa, io, env_map);
     defer scratch.cleanup();
 
-    for (ws.projects.items) |*p| {
-        // Needs Google's binding compiler, so refuse rather than produce an app without its bindings.
-        if (p.hasPlugin(.android_lib) and p.android.data_binding_enabled) return .{
-            .gpa = gpa,
-            .success = false,
-            .error_msg = try std.fmt.allocPrint(gpa, "{s}: data binding in a library module is not supported; use view binding or --use-gradle-bridge", .{p.path}),
-        };
-    }
-
     const v = try variant_mod.resolve(a, app.android, .{ .flavors = opts.flavors, .build_type = opts.build_type });
 
     const t_all = Io.Clock.awake.now(io);
@@ -507,6 +554,10 @@ pub fn buildAndroidWorkspace(
     var key_alias = opts.key_alias;
     var ks_pass_spec = opts.ks_pass_spec;
     var key_pass_spec = opts.key_pass_spec;
+    var sign_enable_v1: ?bool = null;
+    var sign_enable_v2: ?bool = null;
+    var sign_enable_v3: ?bool = null;
+    var sign_enable_v4: ?bool = null;
     var signer_env: ?std.process.Environ.Map = null;
     defer if (signer_env) |*m| m.deinit();
     if (keystore_path == null) {
@@ -517,11 +568,15 @@ pub fn buildAndroidWorkspace(
         for (app.android.signing_configs) |cfg| {
             if (wanted == null or !std.mem.eql(u8, cfg.name, wanted.?)) continue;
             declared = true;
-            switch (try signing.resolve(a, .{ .io = io, .env = env_map, .root_dir = ws.root_dir, .module_dir = app.dir }, cfg)) {
+            switch (try signing.resolve(a, .{ .io = io, .env = env_map, .cli_props = &ws.cli_properties, .root_dir = ws.root_dir, .module_dir = app.dir }, cfg)) {
                 .ok => |r| {
                     missing = null;
                     keystore_path = r.keystore;
                     key_alias = r.key_alias;
+                    sign_enable_v1 = cfg.enable_v1;
+                    sign_enable_v2 = cfg.enable_v2;
+                    sign_enable_v3 = cfg.enable_v3;
+                    sign_enable_v4 = cfg.enable_v4;
                     if (env_map) |em| {
                         signer_env = try em.clone(gpa);
                         try signer_env.?.put("ELDRAG_KS_PASS", r.store_password);
@@ -588,12 +643,48 @@ pub fn buildAndroidWorkspace(
 
     const task_cas: ?*cas_mod.CacheStore = if (opts.storage_mode == .persistent_cas) (opts.app_cas orelse cas) else null;
 
+    const defer_rn_bundle = !opts.unit_test and !opts.lint;
     if (ws.rn_root_dir != null) progress.step("Preparing React Native");
     var rn_prep_opt: ?react_native.PreparedRnProject = if (ws.rn_root_dir) |rn_root|
-        try react_native.prepareRnProject(gpa, io, rn_root, app, scratch.root_dir, v.base_type, env_map, task_cas, build_metrics)
+        try react_native.prepareRnProjectWithOptions(gpa, io, rn_root, app, scratch.root_dir, v.base_type, env_map, task_cas, build_metrics, defer_rn_bundle)
     else
         null;
     defer if (rn_prep_opt) |*rp| rp.deinit();
+
+    // Overlap `:rn:bundleJs` + `:rn:hermesCompile` with `:app:resolveDeps` + `:app:extractAars`.
+    const RnBundleBg = struct {
+        gpa: Allocator,
+        io: Io,
+        spec: react_native.RnBundleSpec,
+        task_cas: ?*cas_mod.CacheStore,
+        build_metrics: ?*metrics.BuildMetrics,
+        has_res: bool = false,
+        err_msg: ?[]const u8 = null,
+
+        fn run(ctx: *@This()) void {
+            ctx.has_res = react_native.runRnBundle(ctx.gpa, ctx.io, ctx.spec, ctx.task_cas, ctx.build_metrics) catch |err| {
+                ctx.err_msg = @errorName(err);
+                return;
+            };
+        }
+    };
+    var rn_bundle_bg: RnBundleBg = undefined;
+    var rn_bundle_thread: ?std.Thread = null;
+    defer if (rn_bundle_thread) |t| t.join();
+    if (rn_prep_opt) |rp| {
+        if (rp.pending_bundle) |bspec| {
+            rn_bundle_bg = .{
+                .gpa = gpa,
+                .io = io,
+                .spec = bspec,
+                .task_cas = task_cas,
+                .build_metrics = build_metrics,
+            };
+            rn_bundle_thread = try std.Thread.spawn(.{}, RnBundleBg.run, .{&rn_bundle_bg});
+        }
+    }
+    var rn_bundle_assets_joined: ?[]const u8 = null;
+    var rn_bundle_res_joined: ?[]const u8 = null;
 
     // 2. Gather local library modules from workspace + extra_modules + RN autolinked modules
     var local_mods: std.ArrayList(LocalLibraryModule) = .empty;
@@ -603,7 +694,11 @@ pub fn buildAndroidWorkspace(
     for (ws.projects.items) |*p| {
         if (p.isAndroid() and p.android.aidl_enabled) try aidl_includes.append(a, try fs_util.path.join(a, &.{ p.dir, "src", "main", "aidl" }));
     }
+    // Mark projects reachable via normal (non-processor) deps so processor-only modules stay off the app DEX/classpath.
+    var normal_reachable = std.StringHashMap(void).init(a);
+    try visitNormalProject(a, ws, app, v, &normal_reachable);
     for (try libraryProjects(a, ws, app, v)) |p| {
+        const is_proc_only = !normal_reachable.contains(p.path);
         const android_lib = p.hasPlugin(.android_lib);
         const mf = try fs_util.path.join(a, &.{ p.dir, "src", "main", "AndroidManifest.xml" });
         const ns = if (!android_lib) "" else blk: {
@@ -623,19 +718,23 @@ pub fn buildAndroidWorkspace(
             }
             if (already_in_rn) continue;
         }
+        const lv = libraryVariant(a, p, app, v) catch |err| switch (err) {
+            error.NoMatchingLibraryFlavor => return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "{s} has no flavor that matches the app's {s} variant; add missingDimensionStrategy or matchingFallbacks", .{ p.path, v.name }) },
+            else => return err,
+        };
         var mod_pg_files: std.ArrayList([]const u8) = .empty;
         for ([_][]const u8{ "consumer-rules.pro", "proguard-rules.pro" }) |pg_name| {
             const pg_p = try fs_util.path.join(a, &.{ p.dir, pg_name });
             if (fs_util.fileExists(io, pg_p)) try mod_pg_files.append(a, pg_p);
         }
-        const lv = libraryVariant(a, p, app, v) catch |err| switch (err) {
-            error.NoMatchingLibraryFlavor => return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "{s} has no flavor that matches the app's {s} variant; add missingDimensionStrategy or matchingFallbacks", .{ p.path, v.name }) },
-            else => return err,
-        };
+        for (lv.consumer_proguard_files) |cpf| {
+            const pg_p = try fs_util.resolvePath(a, p.dir, cpf);
+            if (fs_util.fileExists(io, pg_p)) try appendUniqueStr(a, &mod_pg_files, pg_p);
+        }
         const sets: []const []const u8 = if (android_lib) lv.source_sets else &.{};
         var mod_direct_deps: std.ArrayList(model.ExternalDep) = .empty;
         for (p.dependencies.items) |d| {
-            if (d.scope.isTest() or d.scope == .baseline_profile or d.scope == .kapt or d.scope == .annotation_processor or !wantsDep(lv, d)) continue;
+            if (d.scope.isTest() or d.scope == .baseline_profile or d.scope == .kapt or d.scope == .annotation_processor or d.scope == .core_library_desugaring or !wantsDep(lv, d)) continue;
             switch (d.target) {
                 .external => |ed| try mod_direct_deps.append(a, ed),
                 else => {},
@@ -644,7 +743,62 @@ pub fn buildAndroidWorkspace(
         var mod_src_dirs: std.ArrayList([]const u8) = .empty;
         try mod_src_dirs.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "java"));
         try mod_src_dirs.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "kotlin"));
-        const mod_res_dirs = try sourceSetDirs(a, io, p.dir, sets, "res");
+        if (p.hasPlugin(.kotlin_multiplatform) or p.kotlin.is_multiplatform) {
+            for ([_][]const u8{ "commonMain", "androidMain", "jvmMain" }) |kmp_set| {
+                for ([_][]const u8{ "java", "kotlin" }) |lang| {
+                    const kd = try fs_util.path.join(a, &.{ p.dir, "src", kmp_set, lang });
+                    if (fs_util.dirExists(io, kd)) try mod_src_dirs.append(a, kd);
+                }
+            }
+        }
+        var mod_res_list: std.ArrayList([]const u8) = .empty;
+        try mod_res_list.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "res"));
+        var mod_assets_list: std.ArrayList([]const u8) = .empty;
+        try mod_assets_list.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "assets"));
+        var mod_jni_list: std.ArrayList([]const u8) = .empty;
+        try mod_jni_list.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "jniLibs"));
+        var mod_aidl_list: std.ArrayList([]const u8) = .empty;
+        try mod_aidl_list.appendSlice(a, try sourceSetDirs(a, io, p.dir, sets, "aidl"));
+        var mod_mf_eff = mf;
+        for (p.android.source_sets) |sso| {
+            var match_set = std.mem.eql(u8, sso.name, "main");
+            for (sets) |sn| if (std.mem.eql(u8, sso.name, sn)) {
+                match_set = true;
+            };
+            if (!match_set) continue;
+            for (sso.java_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_src_dirs.append(a, full);
+            }
+            for (sso.kotlin_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_src_dirs.append(a, full);
+            }
+            for (sso.res_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_res_list.append(a, full);
+            }
+            for (sso.assets_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_assets_list.append(a, full);
+            }
+            for (sso.jni_libs_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_jni_list.append(a, full);
+            }
+            for (sso.aidl_dirs) |d| {
+                const full = try fs_util.resolvePath(a, p.dir, d);
+                if (fs_util.dirExists(io, full)) try mod_aidl_list.append(a, full);
+            }
+            if (sso.manifest_file) |smf| mod_mf_eff = try fs_util.resolvePath(a, p.dir, smf);
+        }
+        if (android_lib and lv.res_values.len > 0) {
+            const rv_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "resValues", p.name });
+            if (try resources.writeGradleResValuesXml(gpa, io, rv_dir, lv.res_values)) {
+                try mod_res_list.append(a, rv_dir);
+            }
+        }
+        const mod_res_dirs = mod_res_list.items;
         var mod_manifests: std.ArrayList([]const u8) = .empty;
         for (sets) |set| {
             const set_mf = try fs_util.path.join(a, &.{ p.dir, "src", set, "AndroidManifest.xml" });
@@ -652,8 +806,7 @@ pub fn buildAndroidWorkspace(
         }
         if (p.android.aidl_enabled) {
             const out = try fs_util.path.join(a, &.{ scratch.root_dir, "aidl", p.name });
-            const dirs = try sourceSetDirs(a, io, p.dir, sets, "aidl");
-            if (try codegen.compileAidl(a, gpa, io, aidl_bin, framework_aidl, dirs, aidl_includes.items, out)) |err| {
+            if (try codegen.compileAidl(a, gpa, io, aidl_bin, framework_aidl, mod_aidl_list.items, aidl_includes.items, out)) |err| {
                 return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "aidl failed:\n{s}", .{err}) };
             }
             try mod_src_dirs.append(a, out);
@@ -663,15 +816,21 @@ pub fn buildAndroidWorkspace(
             try codegen.generateViewBindings(a, gpa, io, ns, mod_res_dirs, out);
             try mod_src_dirs.append(a, out);
         }
+        if (p.hasPlugin(.nav_safeargs)) {
+            const out = try fs_util.path.join(a, &.{ scratch.root_dir, "safeargs", p.name });
+            if ((try plugins_mod.generateSafeArgs(a, gpa, io, ns, mod_res_dirs, out)) > 0) {
+                try mod_src_dirs.append(a, out);
+            }
+        }
         try local_mods.append(a, .{
             .name = p.name,
             .namespace = ns,
-            .manifest_path = if (android_lib and fs_util.fileExists(io, mf)) mf else null,
+            .manifest_path = if (android_lib and fs_util.fileExists(io, mod_mf_eff)) mod_mf_eff else null,
             .src_dirs = mod_src_dirs.items,
             .extra_manifests = mod_manifests.items,
             .res_dirs = mod_res_dirs,
-            .assets_dirs = try sourceSetDirs(a, io, p.dir, sets, "assets"),
-            .jni_libs_dirs = try sourceSetDirs(a, io, p.dir, sets, "jniLibs"),
+            .assets_dirs = mod_assets_list.items,
+            .jni_libs_dirs = mod_jni_list.items,
             .has_build_config = android_lib and p.android.build_config_enabled,
             .build_config_fields = try buildConfigFields(a, lv.build_config_fields),
             .proguard_files = mod_pg_files.items,
@@ -679,10 +838,25 @@ pub fn buildAndroidWorkspace(
             .processors = try processorDeps(a, p, .annotation_processor),
             .kapt_processors = try processorDeps(a, p, .kapt),
             .ksp_processors = try processorDeps(a, p, .ksp),
+            .processor_project_paths = try processorProjectPaths(a, p, .annotation_processor),
+            .kapt_project_paths = try processorProjectPaths(a, p, .kapt),
+            .ksp_project_paths = try processorProjectPaths(a, p, .ksp),
+            .is_processor_only = is_proc_only,
+            .project_path = p.path,
             .processor_args = try expandArgs(a, p.android.ksp_args, p.dir, ws.root_dir),
             .kotlin_plugins = try kotlin_tc.compilerPlugins(a, p),
+            .sqldelight_version = p.android.sqldelight_version,
+            .sqldelight_databases = p.android.sqldelight_databases,
+            .kotlin_jvm_target = p.kotlin.jvm_target,
+            .kotlin_opt_in = p.kotlin.opt_in,
+            .kotlin_free_compiler_args = p.kotlin.free_compiler_args,
+            .kotlin_language_version = p.kotlin.language_version,
+            .kotlin_api_version = p.kotlin.api_version,
+            .kotlin_all_warnings_as_errors = p.kotlin.all_warnings_as_errors,
+            .kotlin_explicit_api_mode = p.kotlin.explicit_api_mode,
             .dir = p.dir,
             .hilt = p.hasPlugin(.hilt),
+            .data_binding = android_lib and p.android.data_binding_enabled,
         });
     }
     for (opts.extra_modules) |em| {
@@ -696,10 +870,14 @@ pub fn buildAndroidWorkspace(
     // 3. Gather external dependencies and repositories
     var all_deps: std.ArrayList(model.ExternalDep) = .empty;
     var app_ksp_deps: std.ArrayList(model.ExternalDep) = .empty;
+    var desugar_deps: std.ArrayList(model.ExternalDep) = .empty;
+    var local_dep_files: std.ArrayList([]const u8) = .empty;
+    var desugaring_enabled = app.android.core_library_desugaring_enabled;
     var all_repos: std.ArrayList(model.RepoSpec) = .empty;
-    var has_kotlin_code = app.hasKotlin() or app.android.compose_enabled or (rn_prep_opt != null);
+    var has_kotlin_code = app.hasKotlin() or app.android.compose_enabled or app.hasPlugin(.sqldelight) or app.android.sqldelight_databases.len > 0 or (rn_prep_opt != null);
 
     for (ws.projects.items) |p| {
+        if (p.android.core_library_desugaring_enabled) desugaring_enabled = true;
         for (p.repositories.items) |r| try appendUniqueRepo(a, &all_repos, r);
         if (p.hasPlugin(.android_test)) continue;
         // A library the app does not use may have no matching variant; the module loop above reports one it does.
@@ -712,34 +890,42 @@ pub fn buildAndroidWorkspace(
             const for_device_test = opts.device_test and std.mem.eql(u8, p.path, app.path) and d.scope == .android_test_implementation;
             if ((d.scope.isTest() and !for_unit_test and !for_device_test) or d.scope == .baseline_profile) continue;
             if (!wantsDep(pv, d)) continue;
-            if (d.scope == .ksp and d.target == .project) return .{
-                .gpa = gpa,
-                .success = false,
-                .error_msg = try std.fmt.allocPrint(gpa, "{s}: ksp project(...) is not supported; use --use-gradle-bridge", .{p.path}),
-            };
-            if (d.scope == .kapt or d.scope == .annotation_processor) {
-                if (d.target == .project) return .{
-                    .gpa = gpa,
-                    .success = false,
-                    .error_msg = try std.fmt.allocPrint(gpa, "{s}: {s} project(...) is not supported; use --use-gradle-bridge", .{ p.path, d.scope.label() }),
-                };
+            if (d.scope == .kapt or d.scope == .annotation_processor or d.scope == .lint_checks or d.scope == .lint_publish) continue;
+            if (d.scope == .core_library_desugaring) {
+                switch (d.target) {
+                    .external => |ext| try desugar_deps.append(a, ext),
+                    else => {},
+                }
                 continue;
             }
             if (d.scope == .ksp) {
                 if (std.mem.eql(u8, p.path, app.path)) {
                     switch (d.target) {
                         .external => |ext| try app_ksp_deps.append(a, ext),
-                        .project => {},
+                        else => {},
                     }
                 }
                 continue;
             }
             switch (d.target) {
-                .external => |ext| try all_deps.append(a, ext),
+                .external => |ext| {
+                    var found_flat: std.ArrayList([]const u8) = .empty;
+                    try manifest_mod.collectLocalDepFiles(a, gpa, io, p.dir, d.target, p.repositories.items, &found_flat);
+                    if (found_flat.items.len > 0) {
+                        for (found_flat.items) |fp_item| try appendUniqueStr(a, &local_dep_files, fp_item);
+                    } else {
+                        try all_deps.append(a, ext);
+                    }
+                },
+                .local_file, .local_file_tree => {
+                    var found_local: std.ArrayList([]const u8) = .empty;
+                    try manifest_mod.collectLocalDepFiles(a, gpa, io, p.dir, d.target, p.repositories.items, &found_local);
+                    for (found_local.items) |fp_item| try appendUniqueStr(a, &local_dep_files, fp_item);
+                },
                 .project => {},
             }
         }
-        if (p.hasKotlin() or p.android.compose_enabled) has_kotlin_code = true;
+        if (p.hasKotlin() or p.android.compose_enabled or p.hasPlugin(.sqldelight) or p.android.sqldelight_databases.len > 0) has_kotlin_code = true;
     }
     for (opts.extra_repos) |r| try appendUniqueRepo(a, &all_repos, r);
     for (opts.extra_deps) |ed| try all_deps.append(a, ed);
@@ -773,7 +959,11 @@ pub fn buildAndroidWorkspace(
     try appendUniqueRepo(a, &all_repos, model.RepoSpec.google());
     try appendUniqueRepo(a, &all_repos, model.RepoSpec.mavenCentral());
 
-    if (app.android.data_binding_enabled) try all_deps.appendSlice(a, &databinding.runtime);
+    var any_data_binding = app.android.data_binding_enabled;
+    for (local_mods.items) |lm| if (lm.data_binding) {
+        any_data_binding = true;
+    };
+    if (any_data_binding) try all_deps.appendSlice(a, &databinding.runtime);
 
     const effective_kotlin_ver = if (app.kotlin.version) |kv| kv else if (rn_prep_opt) |rp| rp.kotlin_version else app.kotlinVersion();
     for (ws.projects.items) |p| {
@@ -790,7 +980,7 @@ pub fn buildAndroidWorkspace(
     var uses_kapt = app.hasKotlin() and (try processorDeps(a, app, .kapt)).len > 0;
     if (app.hasKotlin() and app.android.data_binding_enabled) uses_kapt = true;
     for (local_mods.items) |lm| {
-        if (lm.kapt_processors.len > 0) uses_kapt = true;
+        if (lm.kapt_processors.len > 0 or lm.data_binding) uses_kapt = true;
     }
     const needs_exact_kotlin = uses_plugins or uses_kapt or (app.kotlin.version != null);
 
@@ -852,11 +1042,14 @@ pub fn buildAndroidWorkspace(
         break :blk try a.dupe(u8, sd);
     } else null;
 
+    const vm_opt = try resolver_mod.loadVerificationMetadata(a, io, ws.root_dir);
     var res = resolver_mod.Resolver.init(gpa, io, if (opts.storage_mode == .ephemeral) null else cas, .{
         .offline = opts.offline,
         .local_m2_dir = opts.local_m2_dir,
         .ephemeral_dir = deps_eph_dir,
         .android_build_type = v.base_type,
+        .resolution_strategy = app.resolution_strategy,
+        .verification_hashes = if (vm_opt) |*vm| vm else null,
         .max_concurrency = if (opts.max_jobs > 0) opts.max_jobs else 24,
     });
     defer res.deinit();
@@ -875,6 +1068,18 @@ pub fn buildAndroidWorkspace(
     var dep_jar_shas_raw: std.ArrayList([64]u8) = .empty;
     var raw_aar_files: std.ArrayList([]const u8) = .empty;
 
+    for (local_dep_files.items) |lf| {
+        const hr = hash.sha256FileWithSize(io, lf) catch continue;
+        if (std.mem.endsWith(u8, lf, ".aar")) {
+            try aar_inputs.append(a, .{ .name = fs_util.path.basename(lf), .aar_path = lf, .sha256 = hr.hex });
+            try aar_groups.append(a, "local");
+            try aar_shas.append(a, hr.hex);
+        } else if (std.mem.endsWith(u8, lf, ".jar")) {
+            try dep_jars.append(a, lf);
+            try dep_jar_groups_raw.append(a, "local");
+            try dep_jar_shas_raw.append(a, hr.hex);
+        }
+    }
     for (resolved.artifacts) |art| {
         const is_aar = std.mem.eql(u8, art.ext, "aar") or std.mem.endsWith(u8, art.jar_path, ".aar");
         if (is_aar) {
@@ -911,11 +1116,13 @@ pub fn buildAndroidWorkspace(
     }
 
     var all_dep_jars_and_aars: std.ArrayList([]const u8) = .empty;
+    var all_dep_jar_shas: std.ArrayList([64]u8) = .empty;
     var dep_jar_groups: std.ArrayList([]const u8) = .empty;
     var unified_deps_hasher = hash.Hasher.init();
     unified_deps_hasher.updateTag("android:deps:v1");
     for (dep_jars.items, dep_jar_groups_raw.items, dep_jar_shas_raw.items) |j, g, sha| {
         try all_dep_jars_and_aars.append(a, j);
+        try all_dep_jar_shas.append(a, sha);
         try dep_jar_groups.append(a, g);
         unified_deps_hasher.updateStr(g);
         unified_deps_hasher.updateRaw(&sha);
@@ -927,71 +1134,123 @@ pub fn buildAndroidWorkspace(
         unified_deps_hasher.updateRaw(&sha);
         for (ea.classes_jars) |cj| {
             try all_dep_jars_and_aars.append(a, cj);
+            var ch = hash.Hasher.init();
+            ch.updateRaw(&sha);
+            ch.updateStr(fs_util.path.basename(cj));
+            try all_dep_jar_shas.append(a, ch.finalHex());
             try dep_jar_groups.append(a, g);
         }
     }
     const unified_deps_hash = unified_deps_hasher.finalHex();
 
     // 5b. Prefab CMake generation + parallel multi-ABI NDK CMake/Ninja + llvm-strip
+    // Skip native compilation for host JVM unit tests and lint.
+    const run_ndk = !opts.unit_test and !opts.lint;
+    const need_ndk_before_res = app.hasPlugin(.firebase_crashlytics) and v.crashlytics_native_symbols;
     const effective_abis: ?[]const []const u8 = opts.abis orelse
         if (app.android.abi_filters.len > 0) app.android.abi_filters else if (rn_prep_opt) |rp| rp.default_abis else null;
     var ndk_cmake_res: ndk_cmake.NdkCmakeResult = .{ .gpa = gpa, .success = true };
     defer ndk_cmake_res.deinit();
+    var ndk_build_res: ndk_cmake.NdkCmakeResult = .{ .gpa = gpa, .success = true };
+    defer ndk_build_res.deinit();
+    var pf_res_bg: ?prefab.PrefabGenerateResult = null;
+    defer if (pf_res_bg) |*p| p.deinit();
+    var ndk_scratch_bg: ?[]u8 = null;
+    defer if (ndk_scratch_bg) |ns| gpa.free(ns);
+    var nb_scratch_bg: ?[]u8 = null;
+    defer if (nb_scratch_bg) |ns| gpa.free(ns);
 
     var combined_cmake_specs: std.ArrayList(ndk_cmake.CmakeBuildSpec) = .empty;
-    if (rn_prep_opt) |rp| {
-        for (rp.cmake_specs) |cs| try combined_cmake_specs.append(a, cs);
-    }
-    // The app's CMake project, and every library module's.
-    var cmake_projects: std.ArrayList(*const model.ProjectConfig) = .empty;
-    try cmake_projects.append(a, app);
-    try cmake_projects.appendSlice(a, try libraryProjects(a, ws, app, v));
-    for (cmake_projects.items) |proj| {
-        const cmake_rel = proj.android.cmake_path orelse continue;
-        const cmake_abs = if (fs_util.path.isAbsolute(cmake_rel))
-            cmake_rel
-        else
-            try fs_util.path.join(a, &.{ proj.dir, cmake_rel });
-        const cmake_src_dir = if (fs_util.dirExists(io, cmake_abs))
-            cmake_abs
-        else
-            (fs_util.path.dirname(cmake_abs) orelse proj.dir);
+    if (run_ndk) {
+        if (rn_prep_opt) |rp| {
+            for (rp.cmake_specs) |cs| try combined_cmake_specs.append(a, cs);
+        }
+        // The app's CMake project, and every library module's.
+        var cmake_projects: std.ArrayList(*const model.ProjectConfig) = .empty;
+        try cmake_projects.append(a, app);
+        try cmake_projects.appendSlice(a, try libraryProjects(a, ws, app, v));
+        for (cmake_projects.items) |proj| {
+            const cmake_rel = proj.android.cmake_path orelse continue;
+            const cmake_abs = if (fs_util.path.isAbsolute(cmake_rel))
+                cmake_rel
+            else
+                try fs_util.path.join(a, &.{ proj.dir, cmake_rel });
+            const cmake_src_dir = if (fs_util.dirExists(io, cmake_abs))
+                cmake_abs
+            else
+                (fs_util.path.dirname(cmake_abs) orelse proj.dir);
 
-        var dup_cmake = false;
-        for (combined_cmake_specs.items) |ex| {
-            if (std.mem.eql(u8, ex.source_dir, cmake_src_dir)) {
-                dup_cmake = true;
-                break;
+            var dup_cmake = false;
+            for (combined_cmake_specs.items) |ex| {
+                if (std.mem.eql(u8, ex.source_dir, cmake_src_dir)) {
+                    dup_cmake = true;
+                    break;
+                }
+            }
+            if (!dup_cmake) {
+                // The whole path, as two modules may share a short name.
+                const name = try a.dupe(u8, if (proj == app) proj.name else std.mem.trimStart(u8, proj.path, ":"));
+                std.mem.replaceScalar(u8, name, ':', '_');
+                const flags = if (proj == app) v.cmake_flags else proj.android.cmake_flags;
+                try combined_cmake_specs.append(a, .{
+                    .name = name,
+                    .source_dir = cmake_src_dir,
+                    .extra_cmake_args = flags.arguments,
+                    .c_flags = flags.c_flags,
+                    .cpp_flags = flags.cpp_flags,
+                    .targets = flags.targets,
+                    .min_sdk = min_sdk,
+                    .build_type = if (is_debug) "Debug" else "Release",
+                    .stl = "c++_static",
+                });
             }
         }
-        if (!dup_cmake) {
-            // The whole path, as two modules may share a short name.
-            const name = try a.dupe(u8, if (proj == app) proj.name else std.mem.trimStart(u8, proj.path, ":"));
-            std.mem.replaceScalar(u8, name, ':', '_');
-            try combined_cmake_specs.append(a, .{
-                .name = name,
-                .source_dir = cmake_src_dir,
+    }
+
+    var ndk_build_specs: std.ArrayList(ndk_cmake.NdkBuildSpec) = .empty;
+    if (run_ndk) {
+        var nb_projects: std.ArrayList(*const model.ProjectConfig) = .empty;
+        try nb_projects.append(a, app);
+        try nb_projects.appendSlice(a, try libraryProjects(a, ws, app, v));
+        for (nb_projects.items) |proj| {
+            const mk_rel = proj.android.ndk_build_path orelse continue;
+            const mk_abs = try fs_util.resolvePath(a, proj.dir, mk_rel);
+            const amk_cand = try fs_util.path.join(a, &.{ fs_util.path.dirname(mk_abs) orelse proj.dir, "Application.mk" });
+            const flags = if (proj == app) v.ndk_build_flags else proj.android.ndk_build_flags;
+            try ndk_build_specs.append(a, .{
+                .name = proj.name,
+                .android_mk_path = mk_abs,
+                .application_mk_path = if (fs_util.fileExists(io, amk_cand)) amk_cand else null,
+                .arguments = flags.arguments,
+                .c_flags = flags.c_flags,
+                .cpp_flags = flags.cpp_flags,
+                .targets = flags.targets,
                 .min_sdk = min_sdk,
-                .build_type = if (is_debug) "Debug" else "Release",
-                .stl = "c++_static",
             });
         }
     }
 
+    const persistent_cxx_dir: ?[]const u8 = if (opts.storage_mode == .persistent_cas)
+        try fs_util.path.join(a, &.{ app.dir, "build", "eldrag", "cmake", v.name })
+    else
+        null;
+    const persistent_prefab_dir: ?[]const u8 = if (opts.storage_mode == .persistent_cas)
+        try fs_util.path.join(a, &.{ app.dir, "build", "eldrag", "prefab", v.name })
+    else
+        null;
+
     var ndk_unstripped_root: ?[]const u8 = null;
-    if (combined_cmake_specs.items.len > 0) {
+    var ndk_cache_key: ?[64]u8 = null;
+    var ndk_cache_hit = false;
+    var ndk_target_abis: []const []const u8 = &.{};
+    if (run_ndk and combined_cmake_specs.items.len > 0) {
         const default_ndk_abis = [_][]const u8{ "arm64-v8a", "armeabi-v7a", "x86", "x86_64" };
-        const target_abis = effective_abis orelse if (rn_prep_opt) |rp| rp.default_abis else &default_ndk_abis;
+        ndk_target_abis = effective_abis orelse if (rn_prep_opt) |rp| rp.default_abis else &default_ndk_abis;
 
-        const ndk_scratch = try scratch.subDir("ndk");
-        defer gpa.free(ndk_scratch);
+        ndk_scratch_bg = try scratch.subDir("ndk");
         const t_ndk0 = Io.Clock.awake.now(io);
-
-        var ndk_cache_key: ?[64]u8 = null;
-        var ndk_cache_hit = false;
-        // Crashlytics needs the libraries as built; the APK gets them stripped.
         const ndk_unstripped: ?[]const u8 = if (app.hasPlugin(.firebase_crashlytics) and v.crashlytics_native_symbols)
-            try fs_util.path.join(a, &.{ ndk_scratch, "unstripped" })
+            try fs_util.path.join(a, &.{ ndk_scratch_bg.?, "unstripped" })
         else
             null;
         ndk_unstripped_root = ndk_unstripped;
@@ -1000,13 +1259,13 @@ pub fn buildAndroidWorkspace(
                 gpa,
                 io,
                 &sdk,
-                target_abis,
+                ndk_target_abis,
                 combined_cmake_specs.items,
                 extracted_aars,
                 aar_shas.items,
                 rn_prep_opt,
             );
-            const stripped_restore = try fs_util.path.join(gpa, &.{ ndk_scratch, "stripped" });
+            const stripped_restore = try fs_util.path.join(gpa, &.{ ndk_scratch_bg.?, "stripped" });
             errdefer gpa.free(stripped_restore);
             if (try restoreNdkOutputs(task_cas.?, gpa, io, &ndk_cache_key.?, stripped_restore, ndk_unstripped)) {
                 const rels = try fs_util.collectFilesSorted(gpa, io, stripped_restore, ".so");
@@ -1041,51 +1300,152 @@ pub fn buildAndroidWorkspace(
                 gpa.free(stripped_restore);
             }
         }
+    }
 
-        if (!ndk_cache_hit) {
-            const prefab_dir = try scratch.subDir("prefab");
-            defer gpa.free(prefab_dir);
-            progress.step(":app:prefabConfig");
-            const t_pf0 = Io.Clock.awake.now(io);
-            var pf_res = try prefab.generatePrefabConfigs(gpa, io, extracted_aars, target_abis, prefab_dir);
-            defer pf_res.deinit();
-            if (build_metrics) |m| m.recordTask(":app:prefabConfig", .executed, t_pf0.untilNow(io, .awake).toMilliseconds(), null) catch {};
+    const default_nb_abis = [_][]const u8{ "arm64-v8a", "armeabi-v7a", "x86", "x86_64" };
+    const nb_abis: []const []const u8 = if (run_ndk and ndk_build_specs.items.len > 0)
+        (effective_abis orelse if (rn_prep_opt) |rp| rp.default_abis else &default_nb_abis)
+    else
+        &.{};
+    if (run_ndk and ndk_build_specs.items.len > 0) {
+        nb_scratch_bg = try scratch.subDir("ndkbuild");
+    }
 
-            progress.step(":app:ndkCmake");
-            const t_cm0 = Io.Clock.awake.now(io);
-            ndk_cmake_res = try ndk_cmake.buildNativeLibraries(gpa, io, .{
-                .sdk = &sdk,
-                .prefab = &pf_res,
-                .specs = combined_cmake_specs.items,
-                .abis = target_abis,
-                .scratch_dir = ndk_scratch,
-                .symbols_out_dir = opts.native_symbols_out_dir,
-                .unstripped_dir = ndk_unstripped,
-                .max_jobs = opts.max_jobs,
-            }, build_metrics);
-            if (build_metrics) |m| m.recordTask(":app:ndkCmake", if (ndk_cmake_res.success) .executed else .failed, t_cm0.untilNow(io, .awake).toMilliseconds(), ndk_cache_key) catch {};
+    const need_cmake_run = run_ndk and combined_cmake_specs.items.len > 0 and !ndk_cache_hit;
+    const need_nb_run = run_ndk and ndk_build_specs.items.len > 0;
+    if (need_cmake_run) {
+        const prefab_dir = if (persistent_prefab_dir) |pp| blk: {
+            try fs_util.createDirPath(io, pp);
+            break :blk pp;
+        } else blk: {
+            const tmp_pf = try scratch.subDir("prefab");
+            defer gpa.free(tmp_pf);
+            break :blk try a.dupe(u8, tmp_pf);
+        };
+        progress.step(":app:prefabConfig");
+        const t_pf0 = Io.Clock.awake.now(io);
+        pf_res_bg = try prefab.generatePrefabConfigs(gpa, io, extracted_aars, ndk_target_abis, prefab_dir);
+        if (build_metrics) |m| m.recordTask(":app:prefabConfig", .executed, t_pf0.untilNow(io, .awake).toMilliseconds(), null) catch {};
+    }
 
-            if (ndk_cmake_res.success and task_cas != null and ndk_cache_key != null and ndk_cmake_res.stripped_dir.len > 0) {
-                task_cache.storeDirAction(task_cas.?, gpa, io, ":app:ndkCmake", &ndk_cache_key.?, ndk_cmake_res.stripped_dir) catch {};
-                if (ndk_unstripped) |keep| {
-                    const unstripped_key = unstrippedKey(&ndk_cache_key.?);
-                    task_cache.storeDirAction(task_cas.?, gpa, io, ":app:ndkCmake", &unstripped_key, keep) catch {};
+    const NdkBgCtx = struct {
+        gpa: Allocator,
+        io: Io,
+        sdk: *const sdk_mod.AndroidSdk,
+        pf_res: ?*const prefab.PrefabGenerateResult,
+        cmake_specs: []const ndk_cmake.CmakeBuildSpec,
+        cmake_abis: []const []const u8,
+        ndk_scratch: []const u8,
+        persistent_cxx_dir: ?[]const u8,
+        symbols_out_dir: ?[]const u8,
+        unstripped_dir: ?[]const u8,
+        max_jobs: usize,
+        task_cas: ?*cas_mod.CacheStore,
+        ndk_cache_key: ?[64]u8,
+        cmake_res: *ndk_cmake.NdkCmakeResult,
+        nb_specs: []const ndk_cmake.NdkBuildSpec,
+        nb_abis: []const []const u8,
+        nb_scratch: []const u8,
+        nb_res: *ndk_cmake.NdkCmakeResult,
+        build_metrics: ?*metrics.BuildMetrics,
+
+        fn run(ctx: *@This()) void {
+            if (ctx.cmake_specs.len > 0 and ctx.pf_res != null) {
+                const t_cm0 = Io.Clock.awake.now(ctx.io);
+                ctx.cmake_res.* = ndk_cmake.buildNativeLibraries(ctx.gpa, ctx.io, .{
+                    .sdk = ctx.sdk,
+                    .prefab = ctx.pf_res.?,
+                    .specs = ctx.cmake_specs,
+                    .abis = ctx.cmake_abis,
+                    .scratch_dir = ctx.ndk_scratch,
+                    .persistent_cxx_dir = ctx.persistent_cxx_dir,
+                    .symbols_out_dir = ctx.symbols_out_dir,
+                    .unstripped_dir = ctx.unstripped_dir,
+                    .max_jobs = ctx.max_jobs,
+                }, ctx.build_metrics) catch |err| .{
+                    .gpa = ctx.gpa,
+                    .success = false,
+                    .error_output = std.fmt.allocPrint(ctx.gpa, "NDK CMake error: {s}", .{@errorName(err)}) catch null,
+                };
+                if (ctx.build_metrics) |m| m.recordTask(":app:ndkCmake", if (ctx.cmake_res.success) .executed else .failed, t_cm0.untilNow(ctx.io, .awake).toMilliseconds(), ctx.ndk_cache_key) catch {};
+                if (ctx.cmake_res.success and ctx.task_cas != null and ctx.ndk_cache_key != null and ctx.cmake_res.stripped_dir.len > 0) {
+                    task_cache.storeDirAction(ctx.task_cas.?, ctx.gpa, ctx.io, ":app:ndkCmake", &ctx.ndk_cache_key.?, ctx.cmake_res.stripped_dir) catch {};
+                    if (ctx.unstripped_dir) |keep| {
+                        const uk = unstrippedKey(&ctx.ndk_cache_key.?);
+                        task_cache.storeDirAction(ctx.task_cas.?, ctx.gpa, ctx.io, ":app:ndkCmake", &uk, keep) catch {};
+                    }
                 }
+                if (!ctx.cmake_res.success) return;
+            }
+            if (ctx.nb_specs.len > 0) {
+                const t_nb0 = Io.Clock.awake.now(ctx.io);
+                ctx.nb_res.* = ndk_cmake.buildNdkBuildLibraries(ctx.gpa, ctx.io, .{
+                    .sdk = ctx.sdk,
+                    .specs = ctx.nb_specs,
+                    .abis = ctx.nb_abis,
+                    .scratch_dir = ctx.nb_scratch,
+                    .max_jobs = ctx.max_jobs,
+                }, ctx.build_metrics) catch |err| .{
+                    .gpa = ctx.gpa,
+                    .success = false,
+                    .error_output = std.fmt.allocPrint(ctx.gpa, "NDK ndk-build error: {s}", .{@errorName(err)}) catch null,
+                };
+                if (ctx.build_metrics) |m| m.recordTask(":app:ndkBuild", if (ctx.nb_res.success) .executed else .failed, t_nb0.untilNow(ctx.io, .awake).toMilliseconds(), null) catch {};
             }
         }
+    };
 
-        _ = scratch.measureBytes();
-        scratch.discardSubDir("prefab");
-        scratch.discardSubDir("cmake-shims");
+    var ndk_bg_ctx: NdkBgCtx = .{
+        .gpa = gpa,
+        .io = io,
+        .sdk = &sdk,
+        .pf_res = if (pf_res_bg) |*p| p else null,
+        .cmake_specs = if (need_cmake_run) combined_cmake_specs.items else &.{},
+        .cmake_abis = ndk_target_abis,
+        .ndk_scratch = ndk_scratch_bg orelse "",
+        .persistent_cxx_dir = persistent_cxx_dir,
+        .symbols_out_dir = opts.native_symbols_out_dir,
+        .unstripped_dir = ndk_unstripped_root,
+        .max_jobs = opts.max_jobs,
+        .task_cas = task_cas,
+        .ndk_cache_key = ndk_cache_key,
+        .cmake_res = &ndk_cmake_res,
+        .nb_specs = if (need_nb_run) ndk_build_specs.items else &.{},
+        .nb_abis = nb_abis,
+        .nb_scratch = nb_scratch_bg orelse "",
+        .nb_res = &ndk_build_res,
+        .build_metrics = build_metrics,
+    };
 
-        if (!ndk_cmake_res.success) {
-            const err_s = ndk_cmake_res.error_output orelse "NDK CMake build failed";
-            return .{
-                .gpa = gpa,
-                .success = false,
-                .peak_scratch_bytes = scratch.peak_bytes,
-                .error_msg = try gpa.dupe(u8, err_s),
-            };
+    var ndk_thread: ?std.Thread = null;
+    defer if (ndk_thread) |t| t.join();
+    if (need_cmake_run or need_nb_run) {
+        if (need_ndk_before_res) {
+            if (need_cmake_run) progress.step(":app:ndkCmake");
+            ndk_bg_ctx.run();
+            if (opts.storage_mode != .persistent_cas) {
+                scratch.discardSubDir("prefab");
+                scratch.discardSubDir("cmake-shims");
+            }
+            if (!ndk_cmake_res.success) {
+                return .{
+                    .gpa = gpa,
+                    .success = false,
+                    .peak_scratch_bytes = scratch.measureBytes(),
+                    .error_msg = try gpa.dupe(u8, ndk_cmake_res.error_output orelse "NDK CMake build failed"),
+                };
+            }
+            if (!ndk_build_res.success) {
+                return .{
+                    .gpa = gpa,
+                    .success = false,
+                    .peak_scratch_bytes = scratch.measureBytes(),
+                    .error_msg = try gpa.dupe(u8, ndk_build_res.error_output orelse "NDK ndk-build failed"),
+                };
+            }
+        } else {
+            // Overlap NDK CMake/Ninja/ndk-build with aapt2, Kotlin/Java compilation, and D8!
+            ndk_thread = try std.Thread.spawn(.{}, NdkBgCtx.run, .{&ndk_bg_ctx});
         }
     }
 
@@ -1093,7 +1453,12 @@ pub fn buildAndroidWorkspace(
     const gen_dir = try scratch.subDir("gen");
     defer gpa.free(gen_dir);
 
-    const app_manifest = try fs_util.path.join(a, &.{ app.dir, "src", "main", "AndroidManifest.xml" });
+    var app_manifest = try fs_util.path.join(a, &.{ app.dir, "src", "main", "AndroidManifest.xml" });
+    for (app.android.source_sets) |sso| {
+        if (std.mem.eql(u8, sso.name, "main")) {
+            if (sso.manifest_file) |smf| app_manifest = try fs_util.resolvePath(a, app.dir, smf);
+        }
+    }
     var lib_manifests: std.ArrayList([]const u8) = .empty;
     var overlay_manifests: std.ArrayList([]const u8) = .empty;
     for (v.source_sets) |set| {
@@ -1140,12 +1505,20 @@ pub fn buildAndroidWorkspace(
 
     var merged_placeholders: std.ArrayList(manifest_merger.KeyVal) = .empty;
     for (v.manifest_placeholders) |ph| try upsertKeyVal(a, &merged_placeholders, .{ .key = ph.key, .val = ph.val });
+    const secrets_res: ?plugins_mod.SecretsResult = if (app.hasPlugin(.secrets_gradle))
+        try plugins_mod.loadSecrets(a, io, app.dir, ws.root_dir, app.android.secrets_props_file, app.android.secrets_default_file, app.android.secrets_ignore_list)
+    else
+        null;
+    if (secrets_res) |sr| {
+        for (sr.placeholders) |ph| try upsertKeyVal(a, &merged_placeholders, ph);
+    }
     if (rn_prep_opt) |rp| {
         for (rp.manifest_placeholders) |ph| try upsertKeyVal(a, &merged_placeholders, ph);
     }
     for (opts.manifest_placeholders) |ph| try upsertKeyVal(a, &merged_placeholders, ph);
 
     const merged_manifest = try fs_util.path.join(a, &.{ gen_dir, "AndroidManifest.xml" });
+    const merger_report_path = try fs_util.path.join(a, &.{ app.dir, "build", "outputs", "logs", try std.fmt.allocPrint(a, "manifest-merger-{s}-report.txt", .{v.name}) });
     try manifest_merger.mergeManifests(gpa, io, .{
         .app_manifest_path = app_manifest,
         .library_manifests = lib_manifests.items,
@@ -1158,6 +1531,7 @@ pub fn buildAndroidWorkspace(
         .version_name = version_name,
         .placeholders = merged_placeholders.items,
         .output_path = merged_manifest,
+        .report_path = merger_report_path,
     });
 
     // Native libraries, gathered early: Crashlytics wants their build IDs in the resources.
@@ -1170,15 +1544,25 @@ pub fn buildAndroidWorkspace(
 
     var native_libs: std.ArrayList(apk_packager.NativeLibInput) = .empty;
     var seen_so = std.StringHashMap(void).init(a);
-    for (ndk_cmake_res.native_libs) |nl| {
-        if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
-        if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
-        if (!seen_so.contains(nl.archive_path)) {
-            try seen_so.put(nl.archive_path, {});
-            try native_libs.append(a, nl);
+    if (ndk_thread == null) {
+        for (ndk_cmake_res.native_libs) |nl| {
+            if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+            if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+            if (!seen_so.contains(nl.archive_path)) {
+                try seen_so.put(nl.archive_path, {});
+                try native_libs.append(a, nl);
+            }
+        }
+        for (ndk_build_res.native_libs) |nl| {
+            if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+            if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+            if (!seen_so.contains(nl.archive_path)) {
+                try seen_so.put(nl.archive_path, {});
+                try native_libs.append(a, nl);
+            }
         }
     }
-    const already_stripped_count = native_libs.items.len;
+    var already_stripped_count = native_libs.items.len;
     for (opts.extra_native_libs) |nl| {
         if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
         if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
@@ -1194,13 +1578,19 @@ pub fn buildAndroidWorkspace(
         const set = if (set_i == 0) "main" else v.source_sets[set_i - 1];
         const app_jni = try fs_util.path.join(a, &.{ app.dir, "src", set, "jniLibs" });
         try collectJniLibs(a, gpa, io, app_jni, effective_abis, effective_excludes.items, &seen_so, &native_libs);
+        for (app.android.source_sets) |sso| {
+            if (!std.mem.eql(u8, sso.name, set)) continue;
+            for (sso.jni_libs_dirs) |jd| {
+                try collectJniLibs(a, gpa, io, try fs_util.resolvePath(a, app.dir, jd), effective_abis, effective_excludes.items, &seen_so, &native_libs);
+            }
+        }
     }
     for (local_mods.items) |lm| {
         for (lm.jni_libs_dirs) |jd| {
             try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
         }
     }
-    const aar_jni_start = native_libs.items.len;
+    var aar_jni_start = native_libs.items.len;
     for (extracted_aars) |ea| {
         if (ea.jni_dir) |jd| {
             try collectJniLibs(a, gpa, io, jd, effective_abis, effective_excludes.items, &seen_so, &native_libs);
@@ -1258,6 +1648,9 @@ pub fn buildAndroidWorkspace(
             .value_expr = bf.value_expr,
         });
     }
+    if (secrets_res) |sr| {
+        for (sr.build_config_fields) |bf| try upsertBuildConfigField(a, &app_bc_fields, bf);
+    }
     if (rn_prep_opt) |rp| {
         for (rp.extra_app_build_config) |bf| try upsertBuildConfigField(a, &app_bc_fields, bf);
     }
@@ -1301,10 +1694,46 @@ pub fn buildAndroidWorkspace(
     }
 
     // 7. Compile & link Android resources via aapt2 (parallel compile, then immediate flat cleanup)
+    // Process library module Data Binding layouts before aapt2 so resources are <layout>-stripped.
+    var lib_db_aar_dirs: std.ArrayList([]const u8) = .empty;
+    var db_tool_jars_cached: ?[]const []const u8 = null;
+    var extracted_aar_dirs_all: std.ArrayList([]const u8) = .empty;
+    for (extracted_aars) |ea| try extracted_aar_dirs_all.append(a, ea.extract_dir);
+    for (local_mods.items) |*lm| {
+        if (!lm.data_binding) continue;
+        if (db_tool_jars_cached == null) {
+            db_tool_jars_cached = try resolveJars(a, gpa, io, cas, opts, &databinding.compiler, all_repos.items, if (opts.storage_mode == .ephemeral) try fs_util.path.join(a, &.{ scratch.root_dir, "processors" }) else null, build_metrics);
+        }
+        const lib_done = try databinding.process(a, gpa, io, .{
+            .java_path = toolchains.java.java_path,
+            .tool_jars = db_tool_jars_cached.?,
+            .package = lm.namespace,
+            .min_sdk = min_sdk,
+            .is_library = true,
+            .res_dirs = lm.res_dirs,
+            .aar_dirs = extracted_aar_dirs_all.items,
+            .extra_dep_artifact_dirs = lib_db_aar_dirs.items,
+            .work_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "databinding", lm.name }),
+        });
+        switch (lib_done) {
+            .failed => |output| return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "{s}: library data binding failed:\n{s}", .{ lm.name, output }) },
+            .ok => |result| {
+                lm.res_dirs = result.res_dirs;
+                lm.data_binding_aar_dir = result.aar_out_dir;
+                try lib_db_aar_dirs.append(a, result.aar_out_dir);
+                lm.src_dirs = try std.mem.concat(a, []const u8, &.{ lm.src_dirs, &.{result.java_dir} });
+                lm.processors = try std.mem.concat(a, model.ExternalDep, &.{ lm.processors, &databinding.compiler });
+                lm.kapt_processors = try std.mem.concat(a, model.ExternalDep, &.{ lm.kapt_processors, &databinding.compiler });
+                lm.processor_args = try std.mem.concat(a, manifest_merger.KeyVal, &.{ lm.processor_args, result.args });
+            },
+        }
+    }
+
     var res_inputs: std.ArrayList(resources.ResourceDirInput) = .empty;
-    for (extracted_aars) |ea| {
+    for (extracted_aars, 0..) |ea, ei| {
         if (ea.res_dir) |rd| {
-            try res_inputs.append(a, .{ .dir_path = rd, .label = ea.name });
+            const ikey: ?[]const u8 = if (ei < aar_shas.items.len) try a.dupe(u8, &aar_shas.items[ei]) else null;
+            try res_inputs.append(a, .{ .dir_path = rd, .label = ea.name, .immutable_key = ikey });
         }
     }
     for (local_mods.items) |lm| {
@@ -1314,6 +1743,23 @@ pub fn buildAndroidWorkspace(
     }
     if (has_gs or has_crashlytics) {
         try res_inputs.append(a, .{ .dir_path = gs_res_dir, .label = "google_services" });
+    }
+    if (rn_bundle_thread) |t| {
+        t.join();
+        rn_bundle_thread = null;
+        if (rn_bundle_bg.err_msg) |em| {
+            return .{
+                .gpa = gpa,
+                .success = false,
+                .peak_scratch_bytes = scratch.measureBytes(),
+                .error_msg = try std.fmt.allocPrint(gpa, "React Native bundle failed: {s}", .{em}),
+            };
+        }
+        rn_bundle_assets_joined = rn_bundle_bg.spec.rn_bundle_assets;
+        if (rn_bundle_bg.has_res) rn_bundle_res_joined = rn_bundle_bg.spec.rn_bundle_res;
+    }
+    if (rn_bundle_res_joined) |rd| {
+        try res_inputs.append(a, .{ .dir_path = rd, .label = "rn_bundle_res" });
     }
     if (rn_prep_opt) |rp| {
         for (rp.extra_res_dirs) |rd| {
@@ -1325,9 +1771,50 @@ pub fn buildAndroidWorkspace(
     const app_res_main = try fs_util.path.join(a, &.{ app.dir, "src", "main", "res" });
     var app_res: std.ArrayList(resources.ResourceDirInput) = .empty;
     try app_res.append(a, .{ .dir_path = app_res_main, .label = "app_main" });
+    for (app.android.source_sets) |sso| {
+        if (!std.mem.eql(u8, sso.name, "main")) continue;
+        for (sso.res_dirs) |rd| try app_res.append(a, .{ .dir_path = try fs_util.resolvePath(a, app.dir, rd), .label = "app_main_extra" });
+    }
     for (v.source_sets) |set| {
         const set_res = try fs_util.path.join(a, &.{ app.dir, "src", set, "res" });
         if (fs_util.dirExists(io, set_res)) try app_res.append(a, .{ .dir_path = set_res, .label = set });
+        for (app.android.source_sets) |sso| {
+            if (!std.mem.eql(u8, sso.name, set)) continue;
+            for (sso.res_dirs) |rd| {
+                const full = try fs_util.resolvePath(a, app.dir, rd);
+                if (fs_util.dirExists(io, full)) try app_res.append(a, .{ .dir_path = full, .label = set });
+            }
+        }
+    }
+    if (v.res_values.len > 0) {
+        const rv_dir = try fs_util.path.join(a, &.{ gen_dir, "resValues" });
+        if (try resources.writeGradleResValuesXml(gpa, io, rv_dir, v.res_values)) {
+            try app_res.append(a, .{ .dir_path = rv_dir, .label = "resValues" });
+        }
+    }
+    if (app.android.android_resources.generate_locale_config) {
+        var scan_dirs: std.ArrayList([]const u8) = .empty;
+        for (app_res.items) |r| try scan_dirs.append(a, r.dir_path);
+        const locales = if (app.android.android_resources.locale_filters.len > 0)
+            app.android.android_resources.locale_filters
+        else
+            try resources.collectLocaleQualifiers(a, io, scan_dirs.items);
+        const lc_dir = try fs_util.path.join(a, &.{ gen_dir, "localeConfig" });
+        if (try resources.writeLocaleConfigXml(gpa, io, lc_dir, locales)) {
+            try app_res.append(a, .{ .dir_path = lc_dir, .label = "localeConfig" });
+            const mf_raw = try fs_util.readFileAlloc(a, io, merged_manifest, 4 * 1024 * 1024);
+            if (std.mem.indexOf(u8, mf_raw, "android:localeConfig=") == null) {
+                if (std.mem.indexOf(u8, mf_raw, "<application")) |app_pos| {
+                    const patched = try std.fmt.allocPrint(a, "{s}<application android:localeConfig=\"@xml/_generated_res_locale_config\"{s}", .{ mf_raw[0..app_pos], mf_raw[app_pos + "<application".len ..] });
+                    try fs_util.writeFileAtomic(gpa, io, merged_manifest, patched);
+                }
+            }
+        }
+    }
+    if (app.hasPlugin(.oss_licenses)) {
+        const oss_res_dir = try fs_util.path.join(a, &.{ gen_dir, "oss-licenses-res" });
+        try plugins_mod.generateOssLicensesResources(a, gpa, io, all_deps.items, oss_res_dir);
+        try app_res.append(a, .{ .dir_path = oss_res_dir, .label = "ossLicenses" });
     }
     // Data binding rewrites the layouts, so aapt2 gets its copies of the app's resources.
     var bindings: ?databinding.Result = null;
@@ -1336,15 +1823,15 @@ pub fn buildAndroidWorkspace(
         const t_db0 = Io.Clock.awake.now(io);
         var dirs: std.ArrayList([]const u8) = .empty;
         for (app_res.items) |r| try dirs.append(a, r.dir_path);
-        var aar_dirs: std.ArrayList([]const u8) = .empty;
-        for (extracted_aars) |ea| try aar_dirs.append(a, ea.extract_dir);
+        const tool_jars = db_tool_jars_cached orelse try resolveJars(a, gpa, io, cas, opts, &databinding.compiler, all_repos.items, if (opts.storage_mode == .ephemeral) try fs_util.path.join(a, &.{ scratch.root_dir, "processors" }) else null, build_metrics);
         const done = try databinding.process(a, gpa, io, .{
             .java_path = toolchains.java.java_path,
-            .tool_jars = try resolveJars(a, gpa, io, cas, opts, &databinding.compiler, all_repos.items, if (opts.storage_mode == .ephemeral) try fs_util.path.join(a, &.{ scratch.root_dir, "processors" }) else null, build_metrics),
+            .tool_jars = tool_jars,
             .package = app_pkg,
             .min_sdk = min_sdk,
             .res_dirs = dirs.items,
-            .aar_dirs = aar_dirs.items,
+            .aar_dirs = extracted_aar_dirs_all.items,
+            .extra_dep_artifact_dirs = lib_db_aar_dirs.items,
             .work_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "databinding" }),
         });
         if (build_metrics) |m| m.recordTask(":app:dataBindingLayouts", if (done == .ok) .executed else .failed, t_db0.untilNow(io, .awake).toMilliseconds(), null) catch {};
@@ -1394,6 +1881,12 @@ pub fn buildAndroidWorkspace(
         ah.updateInt(u8, if (is_debug) 1 else 0);
         ah.updateInt(u8, if (enable_r8) 1 else 0);
         ah.updateInt(u8, if (enable_shrink_resources) 1 else 0);
+        ah.updateInt(u8, if (app.android.non_final_res_ids orelse enable_shrink_resources) 1 else 0);
+        ah.updateInt(u8, if (app.android.android_resources.generate_locale_config) 1 else 0);
+        if (app.android.android_resources.cruncher_enabled) |ce| ah.updateInt(u8, if (ce) 2 else 1);
+        for (app.android.android_resources.no_compress) |nc| ah.updateStr(nc);
+        for (app.android.android_resources.locale_filters) |lf| ah.updateStr(lf);
+        for (app.android.android_resources.additional_parameters) |ap| ah.updateStr(ap);
         ah.updateStr(application_id);
         if (opts.bundle) ah.updateTag("aab");
         ah.updateRaw(&unified_deps_hash);
@@ -1451,12 +1944,17 @@ pub fn buildAndroidWorkspace(
             .version_name = version_name,
             .debug = is_debug,
             .scratch_dir = res_flat_scratch,
+            .flat_cache_dir = if (opts.storage_mode == .persistent_cas) try fs_util.path.join(a, &.{ app.dir, "build", "eldrag", "aapt2-flat" }) else null,
             .output_ap_path = link_out_ap,
             .output_r_java_dir = r_java_dir,
             .output_r_txt_path = app_r_txt_path,
             .output_proguard_rules_path = aapt_pg_path,
             .proto_format = enable_shrink_resources or opts.bundle,
-            .non_final_ids = enable_shrink_resources,
+            .non_final_ids = app.android.non_final_res_ids orelse enable_shrink_resources,
+            .no_compress = app.android.android_resources.no_compress,
+            .res_configs = app.android.android_resources.locale_filters,
+            .additional_parameters = app.android.android_resources.additional_parameters,
+            .cruncher_enabled = app.android.android_resources.cruncher_enabled,
             .argfile_path = aapt_argfile,
             .max_jobs = opts.max_jobs,
         }, build_metrics);
@@ -1558,10 +2056,15 @@ pub fn buildAndroidWorkspace(
     }}, all_repos.items, processor_eph_dir, build_metrics);
 
     // 8b. Compile local library modules (with per-module CAS JAR cache in persistent-cas mode)
+    const kt_worker_dir: ?[]const u8 = if (opts.use_kotlin_worker and opts.storage_mode == .persistent_cas)
+        (if (cas) |c| c.root_dir else null)
+    else
+        null;
     if (local_mods.items.len > 0) progress.step(":app:compileLocalLibs");
     const t_libs0 = Io.Clock.awake.now(io);
     var local_mods_total: usize = 0;
     var local_mods_cached: usize = 0;
+    var mod_jar_by_path = std.StringHashMap([]const u8).init(a);
     for (local_mods.items, 0..) |lm, m_idx| {
         progress.detail("{s} ({d} of {d} modules)", .{ lm.name, m_idx + 1, local_mods.items.len });
         const mod_plugin_jars = try kotlin_tc.resolvePluginJars(a, gpa, io, plugin_cas, plugin_resolver, all_repos.items, lm.kotlin_plugins.artifacts, effective_kotlin_ver);
@@ -1572,7 +2075,49 @@ pub fn buildAndroidWorkspace(
         if (mod_bc_paths.items[m_idx].len > 0) {
             try appendUniqueStr(a, &mod_java, mod_bc_paths.items[m_idx]);
         }
-        for (lm.src_dirs) |sd| {
+        var mod_src_dirs_eff: std.ArrayList([]const u8) = .empty;
+        for (lm.src_dirs) |sd| try mod_src_dirs_eff.append(a, sd);
+        if (lm.sqldelight_databases.len > 0) {
+            const sq_lbl = try std.fmt.allocPrint(a, ":{s}:sqldelight", .{lm.name});
+            progress.step(sq_lbl);
+            const t_sq0 = Io.Clock.awake.now(io);
+            const sq_deps_dir = if (opts.storage_mode == .ephemeral)
+                try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight-deps" })
+            else
+                try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight-tmp" });
+            const sq_res = try sqldelight_mod.generateDatabases(a, gpa, io, .{
+                .module_name = lm.name,
+                .module_dir = lm.dir,
+                .sqldelight_version = lm.sqldelight_version orelse app.android.sqldelight_version,
+                .databases = lm.sqldelight_databases,
+                .out_root_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight", lm.name }),
+                .java_info = &toolchains.java,
+                .storage_mode = opts.storage_mode,
+                .cas = cas,
+                .task_cas = task_cas,
+                .deps_scratch_dir = sq_deps_dir,
+                .repos = all_repos.items,
+                .local_m2_dir = opts.local_m2_dir,
+                .offline = opts.offline,
+                .max_jobs = opts.max_jobs,
+                .build_metrics = build_metrics,
+            });
+            if (build_metrics) |m| {
+                const st: metrics.TaskStatus = if (sq_res.error_msg != null) .failed else if (sq_res.all_cached) .from_cache else .executed;
+                m.recordTask(sq_lbl, st, t_sq0.untilNow(io, .awake).toMilliseconds(), null) catch {};
+            }
+            if (sq_res.error_msg) |emsg| {
+                defer gpa.free(emsg);
+                return .{
+                    .gpa = gpa,
+                    .success = false,
+                    .peak_scratch_bytes = scratch.measureBytes(),
+                    .error_msg = try std.fmt.allocPrint(gpa, "SQLDelight failed in {s}:\n{s}", .{ lm.name, emsg }),
+                };
+            }
+            for (sq_res.out_dirs) |od| try mod_src_dirs_eff.append(a, od);
+        }
+        for (mod_src_dirs_eff.items) |sd| {
             try collectKtAndJavaFiltered(a, gpa, io, sd, lm.exclude_src_prefixes, &mod_kt, &mod_java);
         }
         var ksp_job: ?ksp.KspJob = null;
@@ -1581,14 +2126,15 @@ pub fn buildAndroidWorkspace(
                 if (rn_mod_offset + kt.module_index == m_idx) ksp_job = kt.job;
             }
         }
-        if (ksp_job == null and lm.ksp_processors.len > 0) {
+        if (ksp_job == null and (lm.ksp_processors.len > 0 or lm.ksp_project_paths.len > 0)) {
             ksp_job = .{
                 .module_name = lm.name,
                 .project_base_dir = lm.dir,
                 .kotlin_version = effective_kotlin_ver,
                 .ksp_version = app.android.ksp_version orelse ksp.kspVersionForKotlin(effective_kotlin_ver),
                 .processor_deps = lm.ksp_processors,
-                .src_dirs = lm.src_dirs,
+                .extra_processor_jars = try resolveProcessorProjectJars(a, &mod_jar_by_path, lm.ksp_project_paths),
+                .src_dirs = mod_src_dirs_eff.items,
                 .extra_java_roots = &.{bc_root},
                 .ap_options = lm.processor_args,
             };
@@ -1610,10 +2156,16 @@ pub fn buildAndroidWorkspace(
         var mod_processors: []const []const u8 = &.{};
         var mod_kapt: []const []const u8 = &.{};
         {
-            const with_kapt = mod_kt.items.len > 0 and lm.kapt_processors.len > 0;
+            const mod_kapt_proj = try resolveProcessorProjectJars(a, &mod_jar_by_path, lm.kapt_project_paths);
+            const mod_apt_proj = try resolveProcessorProjectJars(a, &mod_jar_by_path, lm.processor_project_paths);
+            const with_kapt = mod_kt.items.len > 0 and (lm.kapt_processors.len > 0 or mod_kapt_proj.len > 0);
             const javac_deps = if (with_kapt) lm.processors else try std.mem.concat(a, model.ExternalDep, &.{ lm.processors, lm.kapt_processors });
-            mod_processors = try resolveJars(a, gpa, io, cas, opts, javac_deps, all_repos.items, processor_eph_dir, build_metrics);
-            if (with_kapt) mod_kapt = try resolveJars(a, gpa, io, cas, opts, lm.kapt_processors, all_repos.items, processor_eph_dir, build_metrics);
+            const ext_procs = try resolveJars(a, gpa, io, cas, opts, javac_deps, all_repos.items, processor_eph_dir, build_metrics);
+            mod_processors = try std.mem.concat(a, []const u8, &.{ ext_procs, mod_apt_proj, if (!with_kapt) mod_kapt_proj else &.{} });
+            if (with_kapt) {
+                const ext_kapt = try resolveJars(a, gpa, io, cas, opts, lm.kapt_processors, all_repos.items, processor_eph_dir, build_metrics);
+                mod_kapt = try std.mem.concat(a, []const u8, &.{ ext_kapt, mod_kapt_proj });
+            }
         }
 
         var mod_cache_key: ?[64]u8 = null;
@@ -1623,7 +2175,13 @@ pub fn buildAndroidWorkspace(
             mh.updateStr(lm.name);
             mh.updateStr(lm.namespace);
             mh.updateStr(effective_kotlin_ver);
-            mh.updateStr(app.kotlin.jvm_target orelse "17");
+            mh.updateStr(lm.kotlin_jvm_target orelse app.kotlin.jvm_target orelse "17");
+            for (lm.kotlin_opt_in) |oi| mh.updateStr(oi);
+            for (lm.kotlin_free_compiler_args) |fa| mh.updateStr(fa);
+            if (lm.kotlin_language_version) |lv| mh.updateStr(lv);
+            if (lm.kotlin_api_version) |av| mh.updateStr(av);
+            mh.updateInt(u8, if (lm.kotlin_all_warnings_as_errors) 1 else 0);
+            if (lm.kotlin_explicit_api_mode) |ea| mh.updateStr(ea);
             mh.updateInt(u32, sdk.compile_sdk);
             mh.updateRaw(&unified_deps_hash);
             for (compile_abi_hashes.items) |ch| mh.updateRaw(&ch);
@@ -1637,15 +2195,32 @@ pub fn buildAndroidWorkspace(
             for (lm.kotlin_plugins.options) |o| mh.updateStr(o);
             try hashArgs(a, &mh, lm.processor_args, ws.root_dir);
             mh.updateStr(if (lm.hilt) "hilt" else "");
+            mh.updateStr(if (lm.is_processor_only) "proc" else "lib");
+            if (lm.is_processor_only and lm.dir.len > 0) {
+                const res_dir = try fs_util.path.join(a, &.{ lm.dir, "src", "main", "resources" });
+                if (fs_util.dirExists(io, res_dir)) {
+                    const res_rels = try fs_util.collectFilesSorted(gpa, io, res_dir, null);
+                    defer fs_util.freeStringList(gpa, res_rels);
+                    mh.updateInt(u64, @intCast(res_rels.len));
+                    for (res_rels) |rel| {
+                        const full = try fs_util.path.join(a, &.{ res_dir, rel });
+                        task_cache.hashFileIfPresent(io, &mh, rel, full);
+                    }
+                }
+            }
             const mk = mh.finalHex();
             mod_cache_key = mk;
 
             if (try task_cache.restoreCachedJar(tcas, gpa, &mk)) |hit_val| {
                 var hit = hit_val;
                 defer hit.deinit(gpa);
-                try compile_class_dirs.append(a, try a.dupe(u8, hit.jar_path));
-                try compile_class_hashes.append(a, hit.sha256);
-                try compile_abi_hashes.append(a, jar_abi.hashJar(gpa, io, hit.jar_path) catch hit.sha256);
+                const jar_copy = try a.dupe(u8, hit.jar_path);
+                if (lm.project_path.len > 0) try mod_jar_by_path.put(lm.project_path, jar_copy);
+                if (!lm.is_processor_only) {
+                    try compile_class_dirs.append(a, jar_copy);
+                    try compile_class_hashes.append(a, hit.sha256);
+                    try compile_abi_hashes.append(a, jar_abi.hashJar(gpa, io, hit.jar_path) catch hit.sha256);
+                }
                 local_mods_cached += 1;
                 continue;
             }
@@ -1682,14 +2257,21 @@ pub fn buildAndroidWorkspace(
             .args = lm.processor_args,
             .plugin_jars = mod_plugin_jars,
             .plugin_options = lm.kotlin_plugins.options,
+            .opt_in = lm.kotlin_opt_in,
+            .free_compiler_args = lm.kotlin_free_compiler_args,
+            .language_version = lm.kotlin_language_version,
+            .api_version = lm.kotlin_api_version,
+            .all_warnings_as_errors = lm.kotlin_all_warnings_as_errors,
+            .explicit_api_mode = lm.kotlin_explicit_api_mode,
         };
+        const mod_jvm_target = lm.kotlin_jvm_target orelse app.kotlin.jvm_target orelse "17";
         var compile_err_msg: ?[]u8 = try compileLocalModuleOnce(
             a,
             gpa,
             io,
             toolchains,
             app.dir,
-            app.kotlin.jvm_target orelse "17",
+            mod_jvm_target,
             gen_dir,
             m_idx,
             lm.name,
@@ -1698,6 +2280,8 @@ pub fn buildAndroidWorkspace(
             mod_cls_dir,
             mod_cp,
             mod_javac,
+            kt_worker_dir,
+            env_map,
             build_metrics,
         );
 
@@ -1732,7 +2316,7 @@ pub fn buildAndroidWorkspace(
                     io,
                     toolchains,
                     app.dir,
-                    app.kotlin.jvm_target orelse "17",
+                    mod_jvm_target,
                     gen_dir,
                     m_idx,
                     lm.name,
@@ -1741,6 +2325,8 @@ pub fn buildAndroidWorkspace(
                     mod_cls_dir,
                     iso.classpath,
                     mod_javac,
+                    kt_worker_dir,
+                    env_map,
                     build_metrics,
                 );
                 if (retry_err == null) {
@@ -1762,6 +2348,10 @@ pub fn buildAndroidWorkspace(
             };
         }
         if (mod_ksp_res) |dir| try copyTree(a, gpa, io, dir, mod_cls_dir);
+        if (lm.is_processor_only and lm.dir.len > 0) {
+            const res_dir = try fs_util.path.join(a, &.{ lm.dir, "src", "main", "resources" });
+            if (fs_util.dirExists(io, res_dir)) try copyTree(a, gpa, io, res_dir, mod_cls_dir);
+        }
         if (lm.hilt) {
             if (try hilt.transformDir(a, gpa, io, mod_cls_dir)) |missing| {
                 return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "{s}: {s} was not generated; declare the Hilt compiler with ksp or kapt", .{ lm.name, missing }) };
@@ -1775,15 +2365,25 @@ pub fn buildAndroidWorkspace(
                 if (try task_cache.storeClassDirAsJar(tcas, gpa, io, task_lbl, &mk, mod_cls_dir, tmp_jar)) |stored_val| {
                     var stored = stored_val;
                     defer stored.deinit(gpa);
-                    try compile_class_dirs.append(a, try a.dupe(u8, stored.jar_path));
-                    try compile_class_hashes.append(a, stored.sha256);
-                    try compile_abi_hashes.append(a, jar_abi.hashJar(gpa, io, stored.jar_path) catch stored.sha256);
+                    const jar_copy = try a.dupe(u8, stored.jar_path);
+                    if (lm.project_path.len > 0) try mod_jar_by_path.put(lm.project_path, jar_copy);
+                    if (!lm.is_processor_only) {
+                        try compile_class_dirs.append(a, jar_copy);
+                        try compile_class_hashes.append(a, stored.sha256);
+                        try compile_abi_hashes.append(a, jar_abi.hashJar(gpa, io, stored.jar_path) catch stored.sha256);
+                    }
                     fs_util.deleteTreeIfExists(io, mod_cls_dir) catch {};
                     continue;
                 }
             }
         }
-        try compile_class_dirs.append(a, mod_cls_dir);
+        if (lm.is_processor_only) {
+            const proc_jar = try fs_util.path.join(a, &.{ classes_root, try std.fmt.allocPrint(a, "proc_{d}.jar", .{m_idx}) });
+            try jar_writer.writeDeterministicJar(gpa, io, .{ .input_dirs = &.{mod_cls_dir}, .output_jar_path = proc_jar });
+            if (lm.project_path.len > 0) try mod_jar_by_path.put(lm.project_path, proc_jar);
+        } else {
+            try compile_class_dirs.append(a, mod_cls_dir);
+        }
     }
     if (local_mods_total > 0) {
         if (build_metrics) |m| {
@@ -1797,7 +2397,7 @@ pub fn buildAndroidWorkspace(
     var app_kt: std.ArrayList([]const u8) = .empty;
     var app_java: std.ArrayList([]const u8) = .empty;
     try appendUniqueStr(a, &app_java, app_bc_path);
-    for (try appSourceDirs(a, app.dir, v.source_sets)) |sd| {
+    for (try appSourceDirsWithOverrides(a, app.dir, v.source_sets, app.android.source_sets)) |sd| {
         try collectKtAndJava(a, gpa, io, sd, &app_kt, &app_java);
     }
     for (opts.extra_app_src_dirs) |esd| {
@@ -1833,14 +2433,108 @@ pub fn buildAndroidWorkspace(
         try collectKtAndJava(a, gpa, io, out, &app_kt, &app_java);
         try generated_dirs.append(a, out);
     }
+    if (app.hasPlugin(.nav_safeargs)) {
+        const out = try fs_util.path.join(a, &.{ scratch.root_dir, "safeargs", "app" });
+        var res_dirs: std.ArrayList([]const u8) = .empty;
+        for (0..v.source_sets.len + 1) |i| {
+            try res_dirs.append(a, try fs_util.path.join(a, &.{ app.dir, "src", if (i == 0) "main" else v.source_sets[i - 1], "res" }));
+        }
+        if ((try plugins_mod.generateSafeArgs(a, gpa, io, app_pkg, res_dirs.items, out)) > 0) {
+            try collectKtAndJava(a, gpa, io, out, &app_kt, &app_java);
+            try generated_dirs.append(a, out);
+        }
+    }
+    if (app.hasPlugin(.protobuf)) {
+        const proto_dir = try fs_util.path.join(a, &.{ app.dir, "src", "main", "proto" });
+        if (fs_util.dirExists(io, proto_dir)) {
+            const pfiles = try fs_util.collectFilesSorted(gpa, io, proto_dir, ".proto");
+            defer fs_util.freeStringList(gpa, pfiles);
+            if (pfiles.len > 0) {
+                var protoc_bin: ?[]const u8 = null;
+                if (env_map) |em| {
+                    if (em.get("PATH")) |path_env| {
+                        var pit = std.mem.splitScalar(u8, path_env, ':');
+                        while (pit.next()) |pdir| {
+                            if (pdir.len == 0) continue;
+                            const cand = try fs_util.path.join(a, &.{ pdir, "protoc" });
+                            if (fs_util.fileExists(io, cand)) {
+                                protoc_bin = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const bin = protoc_bin orelse return .{
+                    .gpa = gpa,
+                    .success = false,
+                    .peak_scratch_bytes = scratch.measureBytes(),
+                    .error_msg = try gpa.dupe(u8, "com.google.protobuf plugin requires `protoc` on PATH to compile .proto sources"),
+                };
+                const pb_java = try fs_util.path.join(a, &.{ scratch.root_dir, "protobuf", "java" });
+                const pb_kt: ?[]const u8 = if (app.android.protobuf_kotlin) try fs_util.path.join(a, &.{ scratch.root_dir, "protobuf", "kotlin" }) else null;
+                if (try plugins_mod.generateProtobuf(a, gpa, io, bin, &.{proto_dir}, pb_java, pb_kt, app.android.protobuf_lite)) |err| {
+                    return .{ .gpa = gpa, .success = false, .peak_scratch_bytes = scratch.measureBytes(), .error_msg = try std.fmt.allocPrint(gpa, "protoc failed:\n{s}", .{err}) };
+                }
+                try collectKtAndJava(a, gpa, io, pb_java, &app_kt, &app_java);
+                try generated_dirs.append(a, pb_java);
+                if (pb_kt) |pk| {
+                    try collectKtAndJava(a, gpa, io, pk, &app_kt, &app_java);
+                    try generated_dirs.append(a, pk);
+                }
+            }
+        }
+    }
 
+    if (app.android.sqldelight_databases.len > 0) {
+        progress.step(":app:sqldelight");
+        const t_sq0 = Io.Clock.awake.now(io);
+        const sq_deps_dir = if (opts.storage_mode == .ephemeral)
+            try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight-deps" })
+        else
+            try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight-tmp" });
+        const sq_res = try sqldelight_mod.generateDatabases(a, gpa, io, .{
+            .module_name = app.name,
+            .module_dir = app.dir,
+            .sqldelight_version = app.android.sqldelight_version,
+            .databases = app.android.sqldelight_databases,
+            .out_root_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "sqldelight", "app" }),
+            .java_info = &toolchains.java,
+            .storage_mode = opts.storage_mode,
+            .cas = cas,
+            .task_cas = task_cas,
+            .deps_scratch_dir = sq_deps_dir,
+            .repos = all_repos.items,
+            .local_m2_dir = opts.local_m2_dir,
+            .offline = opts.offline,
+            .max_jobs = opts.max_jobs,
+            .build_metrics = build_metrics,
+        });
+        if (build_metrics) |m| {
+            const st: metrics.TaskStatus = if (sq_res.error_msg != null) .failed else if (sq_res.all_cached) .from_cache else .executed;
+            m.recordTask(":app:sqldelight", st, t_sq0.untilNow(io, .awake).toMilliseconds(), null) catch {};
+        }
+        if (sq_res.error_msg) |emsg| {
+            defer gpa.free(emsg);
+            return .{
+                .gpa = gpa,
+                .success = false,
+                .peak_scratch_bytes = scratch.measureBytes(),
+                .error_msg = try std.fmt.allocPrint(gpa, "SQLDelight failed:\n{s}", .{emsg}),
+            };
+        }
+        for (sq_res.out_dirs) |od| {
+            try collectKtAndJava(a, gpa, io, od, &app_kt, &app_java);
+            try generated_dirs.append(a, od);
+        }
+    }
     if (bindings) |b| {
         try collectKtAndJava(a, gpa, io, b.java_dir, &app_kt, &app_java);
         try generated_dirs.append(a, b.java_dir);
     }
 
     // After the libraries, so processors in :app can see their classes.
-    if (app_ksp_deps.items.len > 0) {
+    const app_ksp_proj_jars = try resolveProcessorProjectJars(a, &mod_jar_by_path, try processorProjectPaths(a, app, .ksp));
+    if (app_ksp_deps.items.len > 0 or app_ksp_proj_jars.len > 0) {
         var ksp_src_dirs: std.ArrayList([]const u8) = .empty;
         for (try appSourceDirs(a, app.dir, v.source_sets)) |sd| {
             if (fs_util.dirExists(io, sd)) try appendUniqueStr(a, &ksp_src_dirs, sd);
@@ -1862,6 +2556,7 @@ pub fn buildAndroidWorkspace(
             .kotlin_version = effective_kotlin_ver,
             .ksp_version = app.android.ksp_version orelse ksp.kspVersionForKotlin(effective_kotlin_ver),
             .processor_deps = app_ksp_deps.items,
+            .extra_processor_jars = app_ksp_proj_jars,
             .src_dirs = ksp_src_dirs.items,
             .extra_sources = &.{app_bc_path},
             .extra_java_roots = &.{bc_root},
@@ -1881,14 +2576,18 @@ pub fn buildAndroidWorkspace(
     const app_cp = try buildCompileClasspath(a, sdk.android_jar, compile_class_dirs.items, all_dep_jars_and_aars.items);
 
     // The binding compiler sees Kotlin sources only through kapt.
+    const app_kapt_proj_jars = try resolveProcessorProjectJars(a, &mod_jar_by_path, try processorProjectPaths(a, app, .kapt));
+    const app_apt_proj_jars = try resolveProcessorProjectJars(a, &mod_jar_by_path, try processorProjectPaths(a, app, .annotation_processor));
     const binding_compiler: []const model.ExternalDep = if (bindings != null) &databinding.compiler else &.{};
-    const app_with_kapt = app_kt.items.len > 0 and ((try processorDeps(a, app, .kapt)).len > 0 or bindings != null);
+    const app_with_kapt = app_kt.items.len > 0 and ((try processorDeps(a, app, .kapt)).len > 0 or app_kapt_proj_jars.len > 0 or bindings != null);
     const kapt_deps = try std.mem.concat(a, model.ExternalDep, &.{ try processorDeps(a, app, .kapt), if (app_with_kapt) binding_compiler else &.{} });
-    const app_processors = try resolveJars(a, gpa, io, cas, opts, if (app_with_kapt)
+    const app_ext_processors = try resolveJars(a, gpa, io, cas, opts, if (app_with_kapt)
         try processorDeps(a, app, .annotation_processor)
     else
         try std.mem.concat(a, model.ExternalDep, &.{ try processorDeps(a, app, .annotation_processor), kapt_deps, binding_compiler }), all_repos.items, processor_eph_dir, build_metrics);
-    const app_kapt: []const []const u8 = if (app_with_kapt) try resolveJars(a, gpa, io, cas, opts, kapt_deps, all_repos.items, processor_eph_dir, build_metrics) else &.{};
+    const app_processors = try std.mem.concat(a, []const u8, &.{ app_ext_processors, app_apt_proj_jars, if (!app_with_kapt) app_kapt_proj_jars else &.{} });
+    const app_ext_kapt: []const []const u8 = if (app_with_kapt) try resolveJars(a, gpa, io, cas, opts, kapt_deps, all_repos.items, processor_eph_dir, build_metrics) else &.{};
+    const app_kapt: []const []const u8 = if (app_with_kapt) try std.mem.concat(a, []const u8, &.{ app_ext_kapt, app_kapt_proj_jars }) else &.{};
     const processor_args = if (bindings) |b| try std.mem.concat(a, manifest_merger.KeyVal, &.{ app_args, b.args }) else app_args;
 
     var app_cache_key: ?[64]u8 = null;
@@ -1962,6 +2661,12 @@ pub fn buildAndroidWorkspace(
 
             progress.step(":app:compileKotlin");
             const t_kt0 = Io.Clock.awake.now(io);
+            const app_kcp_deps = try processorDeps(a, app, .kotlin_compiler_plugin_classpath);
+            const app_kcp_jars = if (app_kcp_deps.len > 0)
+                try resolveJars(a, gpa, io, cas, opts, app_kcp_deps, all_repos.items, if (opts.storage_mode == .ephemeral) try fs_util.path.join(a, &.{ scratch.root_dir, "kcp" }) else null, build_metrics)
+            else
+                &.{};
+            const all_app_plugin_jars = try std.mem.concat(a, []const u8, &.{ app_plugin_jars, app_kcp_jars });
             const kc_out = try kotlin_tc.compileKotlin(gpa, io, &toolchains.java, &toolchains.kotlin, .{
                 .module_name = app.name,
                 .kt_sources = app_kt.items,
@@ -1970,8 +2675,18 @@ pub fn buildAndroidWorkspace(
                 .argfile_path = try fs_util.path.join(a, &.{ gen_dir, "app_kt.args" }),
                 .classpath = app_cp,
                 .jvm_target = app.kotlin.jvm_target orelse "17",
-                .plugin_jars = app_plugin_jars,
+                .jvm_default = app.kotlin.jvm_default,
+                .language_version = app.kotlin.language_version,
+                .api_version = app.kotlin.api_version,
+                .all_warnings_as_errors = app.kotlin.all_warnings_as_errors,
+                .explicit_api_mode = app.kotlin.explicit_api_mode,
+                .opt_in = app.kotlin.opt_in,
+                .free_compiler_args = app.kotlin.free_compiler_args,
+                .multiplatform = app.hasPlugin(.kotlin_multiplatform) or app.kotlin.is_multiplatform,
+                .plugin_jars = all_app_plugin_jars,
                 .plugin_options = app_plugins.options,
+                .worker_cache_dir = if (opts.use_kotlin_worker and opts.storage_mode == .persistent_cas) (if (cas) |c| c.root_dir else null) else null,
+                .env_map = env_map,
                 .cwd = app.dir,
             }, build_metrics);
             defer gpa.free(kc_out.output);
@@ -2003,6 +2718,7 @@ pub fn buildAndroidWorkspace(
                 .generated_dir = if (app_processors.len > 0) try fs_util.path.join(a, &.{ gen_dir, "apt", "app" }) else null,
                 .no_processing = app_kapt.len > 0,
                 .processor_args = processor_args,
+                .compiler_args = app.java.compiler_args,
                 .cwd = app.dir,
             }, build_metrics);
             defer gpa.free(jc_out.output);
@@ -2049,7 +2765,24 @@ pub fn buildAndroidWorkspace(
         for (0..v.source_sets.len + 1) |i| {
             try res_dirs.append(a, try fs_util.path.join(a, &.{ app.dir, "src", if (i == 0) "main" else v.source_sets[i - 1], "res" }));
         }
-        const config = try fs_util.path.join(a, &.{ app.dir, "lint.xml" });
+        var lint_libs: std.ArrayList(lint_mod.LibraryModule) = .empty;
+        for (local_mods.items) |lm| {
+            if (lm.is_processor_only or lm.dir.len == 0 or lm.namespace.len == 0) continue;
+            try lint_libs.append(a, .{
+                .name = lm.name,
+                .manifest = lm.manifest_path,
+                .source_dirs = lm.src_dirs,
+                .resource_dirs = lm.res_dirs,
+                .classpath = all_dep_jars_and_aars.items,
+            });
+        }
+        const config = if (app.android.lint_config) |lc|
+            try fs_util.resolvePath(a, app.dir, lc)
+        else
+            try fs_util.path.join(a, &.{ app.dir, "lint.xml" });
+        const lint_rule_jars = try resolveJars(a, gpa, io, cas, opts, try processorDeps(a, app, .lint_checks), all_repos.items, processor_eph_dir, build_metrics);
+        const sarif_report = if (app.android.lint_sarif_report) try std.fmt.allocPrint(a, "{s}/build/reports/lint-results-{s}.sarif", .{ app.dir, v.name }) else null;
+        const xml_report = if (app.android.lint_xml_report) try std.fmt.allocPrint(a, "{s}/build/reports/lint-results-{s}.xml", .{ app.dir, v.name }) else null;
         const report = try std.fmt.allocPrint(a, "{s}/build/reports/lint-results-{s}.html", .{ app.dir, v.name });
         progress.step(":app:lint");
         const t_lt0 = Io.Clock.awake.now(io);
@@ -2068,9 +2801,18 @@ pub fn buildAndroidWorkspace(
             },
             .resource_dirs = res_dirs.items,
             .classpath = try buildCompileClasspath(a, sdk.android_jar, compile_class_dirs.items, all_dep_jars_and_aars.items),
+            .library_modules = lint_libs.items,
             .config = if (fs_util.fileExists(io, config)) config else null,
             .baseline = if (app.android.lint_baseline) |b| try fs_util.resolvePath(a, app.dir, b) else null,
             .disable = app.android.lint_disable,
+            .check_only = app.android.lint_check_only,
+            .enable = app.android.lint_enable,
+            .error_ids = app.android.lint_error,
+            .warning_ids = app.android.lint_warning,
+            .fatal_ids = app.android.lint_fatal,
+            .sarif_report = sarif_report,
+            .xml_report = xml_report,
+            .lint_rule_jars = lint_rule_jars,
             .warnings_as_errors = app.android.lint_warnings_as_errors,
             .html_report = report,
             .work_dir = try fs_util.path.join(a, &.{ scratch.root_dir, "lint" }),
@@ -2093,8 +2835,20 @@ pub fn buildAndroidWorkspace(
         const set = if (asset_set == 0) "main" else v.source_sets[asset_set - 1];
         const app_assets = try fs_util.path.join(a, &.{ app.dir, "src", set, "assets" });
         if (aar_mod.dirHasAnyFile(gpa, io, app_assets)) try assets_dirs.append(a, .{ .dir_path = app_assets });
+        for (app.android.source_sets) |sso| {
+            if (!std.mem.eql(u8, sso.name, set)) continue;
+            for (sso.assets_dirs) |ad| {
+                const full = try fs_util.resolvePath(a, app.dir, ad);
+                if (aar_mod.dirHasAnyFile(gpa, io, full)) try assets_dirs.append(a, .{ .dir_path = full });
+            }
+        }
     }
     for (opts.extra_assets_dirs) |ead| {
+        if (aar_mod.dirHasAnyFile(gpa, io, ead)) {
+            try assets_dirs.append(a, .{ .dir_path = ead });
+        }
+    }
+    if (rn_bundle_assets_joined) |ead| {
         if (aar_mod.dirHasAnyFile(gpa, io, ead)) {
             try assets_dirs.append(a, .{ .dir_path = ead });
         }
@@ -2130,7 +2884,36 @@ pub fn buildAndroidWorkspace(
             return .{ .gpa = gpa, .success = true };
         }
         const test_cls_dir = try fs_util.path.join(a, &.{ classes_root, "unit-test" });
-        const main_cp = try buildCompileClasspath(a, sdk.android_jar, compile_class_dirs.items, all_dep_jars_and_aars.items);
+        var main_cp_list: std.ArrayList([]const u8) = .empty;
+        try main_cp_list.appendSlice(a, try buildCompileClasspath(a, sdk.android_jar, compile_class_dirs.items, all_dep_jars_and_aars.items));
+        // Compile testFixtures from local Android library modules that enable testFixtures
+        for (ws.projects.items) |*p| {
+            if (!p.android.test_fixtures_enabled) continue;
+            const tf_out = try fs_util.path.join(a, &.{ classes_root, try std.fmt.allocPrint(a, "testFixtures_{s}", .{p.name}) });
+            var tf_kt: std.ArrayList([]const u8) = .empty;
+            var tf_java: std.ArrayList([]const u8) = .empty;
+            for ([_][]const u8{ "kotlin", "java" }) |lang| {
+                try collectKtAndJava(a, gpa, io, try fs_util.path.join(a, &.{ p.dir, "src", "testFixtures", lang }), &tf_kt, &tf_java);
+            }
+            if (tf_kt.items.len == 0 and tf_java.items.len == 0) continue;
+            if (try compileSources(a, gpa, io, toolchains, .{
+                .name = p.name,
+                .kt = tf_kt.items,
+                .java = tf_java.items,
+                .out_dir = tf_out,
+                .classpath = main_cp_list.items,
+                .friends = compile_class_dirs.items,
+                .plugin_jars = app_plugin_jars,
+                .plugin_options = app_plugins.options,
+                .jvm_target = p.kotlin.jvm_target orelse "17",
+                .work_dir = gen_dir,
+                .cwd = p.dir,
+            }, opts, effective_kotlin_ver, kotlin_eph_dir, needs_exact_kotlin, cas, build_metrics)) |msg| {
+                return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "testFixtures compilation failed in {s}:\n{s}", .{ p.path, msg }) };
+            }
+            try main_cp_list.append(a, tf_out);
+        }
+        const main_cp = main_cp_list.items;
         const failed = try compileSources(a, gpa, io, toolchains, .{
             .name = app.name,
             .kt = test_kt.items,
@@ -2177,6 +2960,7 @@ pub fn buildAndroidWorkspace(
         }
         progress.step(":app:unitTest");
         const t_ut0 = Io.Clock.awake.now(io);
+        const ut_report_dir = try std.fmt.allocPrint(a, "{s}/build/test-results/test{s}UnitTest", .{ app.dir, try capitalized(a, v.name) });
         const ran = try java_tc.runTests(gpa, io, &toolchains.java, .{
             .test_class_dirs = &.{test_cls_dir},
             .classpath = run_cp.items,
@@ -2185,7 +2969,12 @@ pub fn buildAndroidWorkspace(
             .system_properties = app.java.test_system_properties,
             .environment = app.java.test_environment,
             .filters = opts.test_filters,
+            .include_tags = app.java.test_include_tags,
+            .exclude_tags = app.java.test_exclude_tags,
+            .jacoco_agent_jar = app.java.jacoco_agent_jar,
+            .jacoco_destfile = if (app.java.jacoco_agent_jar != null) try std.fmt.allocPrint(a, "{s}/build/jacoco/test{s}UnitTest.exec", .{ app.dir, try capitalized(a, v.name) }) else null,
             .work_dir = gen_dir,
+            .report_dir = ut_report_dir,
         }, build_metrics);
         defer gpa.free(ran.output);
         if (build_metrics) |m| m.recordTask(":app:unitTest", if (ran.success) .executed else .failed, t_ut0.untilNow(io, .awake).toMilliseconds(), null) catch {};
@@ -2201,6 +2990,15 @@ pub fn buildAndroidWorkspace(
         var test_java: std.ArrayList([]const u8) = .empty;
         for (try testSourceDirs(a, app.dir, "androidTest", v.source_sets)) |sd| {
             try collectKtAndJava(a, gpa, io, sd, &test_kt, &test_java);
+        }
+        for (ws.projects.items) |*p| {
+            if (!p.hasPlugin(.android_test)) continue;
+            if (p.android.target_project_path) |tp| {
+                if (!std.mem.eql(u8, tp, app.path)) continue;
+            }
+            for ([_][]const u8{ "java", "kotlin" }) |lang| {
+                try collectKtAndJava(a, gpa, io, try fs_util.path.join(a, &.{ p.dir, "src", "main", lang }), &test_kt, &test_java);
+            }
         }
         if (test_kt.items.len == 0 and test_java.items.len == 0) {
             if (!opts.quiet) progress.note("[eldrag] No instrumented tests in {s}", .{try fs_util.path.join(a, &.{ app.dir, "src", "androidTest" })});
@@ -2240,7 +3038,26 @@ pub fn buildAndroidWorkspace(
         scratch.discardSubDir("kotlin-compiler");
     }
 
-    // 9. Compile/shrink all classes & JARs into DEX via R8 (release/minify) or D8
+    // 9. Compile/shrink all classes & JARs into DEX via R8 (release/minify) or D8 (+ L8 if coreLibraryDesugaring is on)
+    var desugar_jars: []const []const u8 = &.{};
+    var desugar_json_path: ?[]const u8 = null;
+    var desugar_pg_out: ?[]const u8 = null;
+    var desugar_hash: [64]u8 = @splat('0');
+    if (desugaring_enabled and desugar_deps.items.len > 0) {
+        const ds_eph = if (opts.storage_mode == .ephemeral) try fs_util.path.join(a, &.{ scratch.root_dir, "desugar-deps" }) else null;
+        desugar_jars = try resolveJars(a, gpa, io, cas, opts, desugar_deps.items, all_repos.items, ds_eph, build_metrics);
+        const dj_target = try fs_util.path.join(a, &.{ scratch.root_dir, "desugar.json" });
+        if (try dex.extractDesugarConfigJson(gpa, io, desugar_jars, dj_target)) |found_dj| {
+            defer gpa.free(found_dj);
+            desugar_json_path = try a.dupe(u8, found_dj);
+            if (enable_r8) desugar_pg_out = try fs_util.path.join(a, &.{ scratch.root_dir, "desugar-keep.pro" });
+            var dsh = hash.Hasher.init();
+            task_cache.hashFileIfPresent(io, &dsh, "desugar.json", found_dj);
+            for (desugar_jars) |dj| task_cache.hashFileIfPresent(io, &dsh, fs_util.path.basename(dj), dj);
+            desugar_hash = dsh.finalHex();
+        }
+    }
+
     var dex_inputs: std.ArrayList([]const u8) = .empty;
     for (compile_class_dirs.items) |cd| try dex_inputs.append(a, cd);
     for (all_dep_jars_and_aars.items) |jp| try dex_inputs.append(a, jp);
@@ -2290,7 +3107,7 @@ pub fn buildAndroidWorkspace(
     }
     const renamed_profile = try fs_util.path.join(a, &.{ scratch.root_dir, "baseline-prof.r8.txt" });
     // AGP 8 runs R8 in full mode unless gradle.properties says otherwise.
-    const full_mode_setting = try signing.value(a, .{ .io = io, .env = env_map, .root_dir = ws.root_dir, .module_dir = app.dir }, .{ .from = .gradle_property, .key = "android.enableR8.fullMode" });
+    const full_mode_setting = try signing.value(a, .{ .io = io, .env = env_map, .cli_props = &ws.cli_properties, .root_dir = ws.root_dir, .module_dir = app.dir }, .{ .from = .gradle_property, .key = "android.enableR8.fullMode" });
     const pg_compat = full_mode_setting != null and std.mem.eql(u8, std.mem.trim(u8, full_mode_setting.?, " \r"), "false");
 
     var dex_res = if (enable_r8) blk: {
@@ -2315,6 +3132,24 @@ pub fn buildAndroidWorkspace(
             if (fs_util.fileExists(io, rp)) try appendUniqueStr(a, &pg_rules, rp);
         }
 
+        const uses_libs = try dex.collectManifestUsesLibraries(a, io, merged_manifest);
+        var r8_extra_libs: std.ArrayList([]const u8) = .empty;
+        var uses_lib_dontwarn: std.ArrayList(u8) = .empty;
+        const opt_dir = try fs_util.path.join(a, &.{ fs_util.path.dirname(sdk.android_jar) orelse "", "optional" });
+        for (uses_libs) |lib_name| {
+            const opt_jar = try fs_util.path.join(a, &.{ opt_dir, try std.fmt.allocPrint(a, "{s}.jar", .{lib_name}) });
+            if (fs_util.fileExists(io, opt_jar)) {
+                try appendUniqueStr(a, &r8_extra_libs, opt_jar);
+            } else {
+                try uses_lib_dontwarn.print(a, "-dontwarn {s}.**\n", .{lib_name});
+            }
+        }
+        if (uses_lib_dontwarn.items.len > 0) {
+            const dw_path = try fs_util.path.join(a, &.{ gen_dir, "uses-library-dontwarn.pro" });
+            try fs_util.writeFileAtomic(gpa, io, dw_path, uses_lib_dontwarn.items);
+            try appendUniqueStr(a, &pg_rules, dw_path);
+        }
+
         progress.step(":app:r8Shrink");
         const t_r80 = Io.Clock.awake.now(io);
         var r8_cache_key: ?[64]u8 = null;
@@ -2330,9 +3165,11 @@ pub fn buildAndroidWorkspace(
             rh.updateInt(u8, if (opts.obfuscate) 1 else 0);
             rh.updateInt(u8, if (enable_shrink_resources) 1 else 0);
             rh.updateRaw(&unified_deps_hash);
+            if (desugar_json_path != null) rh.updateRaw(&desugar_hash);
             if (opts.bundle) rh.updateTag("aab");
             for (compile_class_hashes.items) |ch| rh.updateRaw(&ch);
             for (pg_rules.items) |pf| task_cache.hashFileIfPresent(io, &rh, fs_util.path.basename(pf), pf);
+            for (r8_extra_libs.items) |el| task_cache.hashFileIfPresent(io, &rh, fs_util.path.basename(el), el);
             if (enable_shrink_resources) task_cache.hashFileIfPresent(io, &rh, "proto_ap", proto_ap_path);
             const rk = rh.finalHex();
             r8_cache_key = rk;
@@ -2395,9 +3232,12 @@ pub fn buildAndroidWorkspace(
             .obfuscate = opts.obfuscate,
             .input_jars_and_dirs = dex_inputs.items,
             .proguard_files = pg_rules.items,
+            .extra_lib_jars = r8_extra_libs.items,
             .android_resources_in = if (enable_shrink_resources) proto_ap_path else null,
             .android_resources_out = if (!enable_shrink_resources) null else if (opts.bundle) ap_path else shrunk_proto_ap,
             .pg_map_output = mapping_path,
+            .desugared_lib_json = desugar_json_path,
+            .desugared_lib_pg_conf_output = desugar_pg_out,
             .thread_count = opts.max_jobs,
             .output_dex_dir = dex_out_dir,
             .scratch_dir = dex_stage,
@@ -2473,6 +3313,7 @@ pub fn buildAndroidWorkspace(
             dh.updateInt(u32, sdk.compile_sdk);
             dh.updateInt(u8, if (is_debug) 1 else 0);
             dh.updateRaw(&unified_deps_hash);
+            if (desugar_json_path != null) dh.updateRaw(&desugar_hash);
             for (compile_class_hashes.items) |ch| dh.updateRaw(&ch);
             const dk = dh.finalHex();
             dex_cache_key = dk;
@@ -2491,46 +3332,28 @@ pub fn buildAndroidWorkspace(
                 fs_util.freeStringList(gpa, dex_abs);
             }
 
-            // Tier 2: incremental two-stage D8 when external deps are unchanged (e.g. only :app edited)
+            // Tier 2: per-JAR / bucketed pre-dexing + parallel D8 + DEX merge
             if (all_dep_jars_and_aars.items.len > 0 and compile_class_dirs.items.len > 0) {
-                var dep_dh = hash.Hasher.init();
-                dep_dh.updateTag("android:d8DepsArchive:v1");
-                dep_dh.updateInt(u32, min_sdk);
-                dep_dh.updateInt(u32, sdk.compile_sdk);
-                dep_dh.updateInt(u8, if (is_debug) 1 else 0);
-                dep_dh.updateRaw(&unified_deps_hash);
-                const dep_dk = dep_dh.finalHex();
-
-                const deps_dex_dir = try fs_util.path.join(a, &.{ dex_stage, "deps-dex" });
-                try fs_util.createDirPath(io, deps_dex_dir);
-                const deps_dex_zip = try fs_util.path.join(a, &.{ deps_dex_dir, "deps.dex.zip" });
-
-                var have_deps_zip = try task_cache.restoreDirAction(tcas, gpa, io, &dep_dk, deps_dex_dir) and fs_util.fileExists(io, deps_dex_zip);
-                if (!have_deps_zip) {
-                    const dep_stage = try fs_util.path.join(a, &.{ dex_stage, "dep-stage" });
-                    var dep_d8 = try dex.compileToDex(gpa, io, .{
-                        .java_path = toolchains.java.java_path,
-                        .sdk = &sdk,
-                        .min_sdk = min_sdk,
-                        .debug = is_debug,
-                        .intermediate = true,
-                        .input_jars_and_dirs = all_dep_jars_and_aars.items,
-                        .output_dex_dir = deps_dex_dir,
-                        .output_zip_path = deps_dex_zip,
-                        .scratch_dir = dep_stage,
-                        .cwd = app.dir,
-                    }, build_metrics);
-                    defer dep_d8.deinit(gpa);
-                    if (dep_d8.success and fs_util.fileExists(io, deps_dex_zip)) {
-                        task_cache.storeFilesAction(tcas, gpa, ":app:d8Deps", &dep_dk, &.{.{
-                            .rel_path = "deps.dex.zip",
-                            .abs_path = deps_dex_zip,
-                        }}) catch {};
-                        have_deps_zip = true;
-                    }
+                var dep_bucket_inputs = try a.alloc(dex.DepBucketInput, all_dep_jars_and_aars.items.len);
+                for (all_dep_jars_and_aars.items, all_dep_jar_shas.items, 0..) |jp, jsha, bi| {
+                    dep_bucket_inputs[bi] = .{ .jar_path = jp, .sha256 = jsha };
                 }
-
-                if (have_deps_zip) {
+                const buckets_dir = try fs_util.path.join(a, &.{ dex_stage, "dep-buckets" });
+                const pre_dexed = try dex.preDexDepBucketsParallel(gpa, io, tcas, .{
+                    .java_path = toolchains.java.java_path,
+                    .sdk = &sdk,
+                    .min_sdk = min_sdk,
+                    .debug = is_debug,
+                    .desugared_lib_json = desugar_json_path,
+                    .desugar_hash = if (desugar_json_path != null) &desugar_hash else null,
+                    .deps = dep_bucket_inputs,
+                    .all_classpath_jars = all_dep_jars_and_aars.items,
+                    .scratch_dir = buckets_dir,
+                    .cwd = app.dir,
+                    .max_jobs = opts.max_jobs,
+                }, build_metrics);
+                if (pre_dexed) |bucket_zips| {
+                    defer fs_util.freeStringList(gpa, bucket_zips);
                     const app_dex_zip = try fs_util.path.join(a, &.{ dex_stage, "app.dex.zip" });
                     const app_stage = try fs_util.path.join(a, &.{ dex_stage, "app-stage" });
                     var app_d8 = try dex.compileToDex(gpa, io, .{
@@ -2541,6 +3364,7 @@ pub fn buildAndroidWorkspace(
                         .intermediate = true,
                         .input_jars_and_dirs = compile_class_dirs.items,
                         .classpath_jars = all_dep_jars_and_aars.items,
+                        .desugared_lib_json = desugar_json_path,
                         .output_dex_dir = dex_out_dir,
                         .output_zip_path = app_dex_zip,
                         .scratch_dir = app_stage,
@@ -2549,6 +3373,9 @@ pub fn buildAndroidWorkspace(
                     defer app_d8.deinit(gpa);
 
                     if (app_d8.success and fs_util.fileExists(io, app_dex_zip)) {
+                        var merge_inputs: std.ArrayList([]const u8) = .empty;
+                        try merge_inputs.append(a, app_dex_zip);
+                        for (bucket_zips) |bz| try merge_inputs.append(a, bz);
                         const merge_stage = try fs_util.path.join(a, &.{ dex_stage, "merge-stage" });
                         var merge_d8 = try dex.compileToDex(gpa, io, .{
                             .java_path = toolchains.java.java_path,
@@ -2556,7 +3383,7 @@ pub fn buildAndroidWorkspace(
                             .min_sdk = min_sdk,
                             .debug = is_debug,
                             .intermediate = false,
-                            .input_jars_and_dirs = &.{ app_dex_zip, deps_dex_zip },
+                            .input_jars_and_dirs = merge_inputs.items,
                             .output_dex_dir = dex_out_dir,
                             .scratch_dir = merge_stage,
                             .cwd = app.dir,
@@ -2578,6 +3405,7 @@ pub fn buildAndroidWorkspace(
             .min_sdk = min_sdk,
             .debug = is_debug,
             .input_jars_and_dirs = dex_inputs.items,
+            .desugared_lib_json = desugar_json_path,
             .output_dex_dir = dex_out_dir,
             .scratch_dir = dex_stage,
             .cwd = app.dir,
@@ -2603,11 +3431,104 @@ pub fn buildAndroidWorkspace(
     };
     defer dex_res.deinit(gpa);
 
+    var all_dex_files: std.ArrayList([]const u8) = .empty;
+    try all_dex_files.appendSlice(a, dex_res.dex_files);
+    if (desugar_json_path) |dlj| {
+        const l8_out_dir = try scratch.subDir("l8-dex");
+        defer gpa.free(l8_out_dir);
+        const l8_stage = try scratch.subDir("l8-stage");
+        defer gpa.free(l8_stage);
+        progress.step(":app:l8DexDesugaring");
+        const t_l8 = Io.Clock.awake.now(io);
+        var l8_res = try dex.compileDesugaredLibWithL8(gpa, io, .{
+            .java_path = toolchains.java.java_path,
+            .sdk = &sdk,
+            .min_sdk = min_sdk,
+            .debug = is_debug,
+            .desugared_lib_json = dlj,
+            .desugar_jars = desugar_jars,
+            .pg_conf_path = desugar_pg_out,
+            .output_dex_dir = l8_out_dir,
+            .scratch_dir = l8_stage,
+            .cwd = app.dir,
+        }, build_metrics);
+        defer l8_res.deinit(gpa);
+        if (build_metrics) |m| m.recordTask(":app:l8DexDesugaring", if (l8_res.success) .executed else .failed, t_l8.untilNow(io, .awake).toMilliseconds(), null) catch {};
+        if (!l8_res.success) {
+            return .{ .gpa = gpa, .success = false, .peak_scratch_bytes = scratch.measureBytes(), .error_msg = try std.fmt.allocPrint(gpa, "L8 coreLibraryDesugaring failed:\n{s}", .{l8_res.output}) };
+        }
+        for (l8_res.dex_files) |ldf| {
+            const idx = all_dex_files.items.len + 1;
+            const renamed = try fs_util.path.join(a, &.{ dex_out_dir, try std.fmt.allocPrint(a, "classes{d}.dex", .{idx}) });
+            try fs_util.copyFileCreatingParents(io, ldf, renamed);
+            try all_dex_files.append(a, renamed);
+        }
+    }
+
     // Use-and-throw: discard generated Java/R/class/codegen/KSP dirs immediately after dexing!
     scratch.discardSubDir("gen");
     scratch.discardSubDir("classes");
     scratch.discardSubDir("rn-codegen");
     scratch.discardSubDir("ksp");
+
+    // Join background NDK CMake/Ninja/ndk-build thread before stripping/packaging.
+    if (ndk_thread) |t| {
+        t.join();
+        ndk_thread = null;
+        if (opts.storage_mode != .persistent_cas) {
+            scratch.discardSubDir("prefab");
+            scratch.discardSubDir("cmake-shims");
+        }
+        if (!ndk_cmake_res.success) {
+            return .{
+                .gpa = gpa,
+                .success = false,
+                .peak_scratch_bytes = scratch.measureBytes(),
+                .error_msg = try gpa.dupe(u8, ndk_cmake_res.error_output orelse "NDK CMake build failed"),
+            };
+        }
+        if (!ndk_build_res.success) {
+            return .{
+                .gpa = gpa,
+                .success = false,
+                .peak_scratch_bytes = scratch.measureBytes(),
+                .error_msg = try gpa.dupe(u8, ndk_build_res.error_output orelse "NDK ndk-build failed"),
+            };
+        }
+        var prepended: std.ArrayList(apk_packager.NativeLibInput) = .empty;
+        var seen_ndk = std.StringHashMap(void).init(a);
+        for (ndk_cmake_res.native_libs) |nl| {
+            if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+            if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+            if (!seen_ndk.contains(nl.archive_path)) {
+                try seen_ndk.put(nl.archive_path, {});
+                try prepended.append(a, nl);
+            }
+        }
+        for (ndk_build_res.native_libs) |nl| {
+            if (!abiAllowed(effective_abis, abiFromArchivePath(nl.archive_path))) continue;
+            if (isExcludedNativeLib(effective_excludes.items, nl.archive_path)) continue;
+            if (!seen_ndk.contains(nl.archive_path)) {
+                try seen_ndk.put(nl.archive_path, {});
+                try prepended.append(a, nl);
+            }
+        }
+        if (prepended.items.len > 0) {
+            var merged: std.ArrayList(apk_packager.NativeLibInput) = .empty;
+            for (prepended.items) |nl| try merged.append(a, nl);
+            var dropped_before_aar: usize = 0;
+            for (native_libs.items, 0..) |nl, idx| {
+                if (seen_ndk.contains(nl.archive_path)) {
+                    if (idx < aar_jni_start) dropped_before_aar += 1;
+                    continue;
+                }
+                try merged.append(a, nl);
+            }
+            already_stripped_count = prepended.items.len;
+            aar_jni_start = aar_jni_start + prepended.items.len - dropped_before_aar;
+            native_libs = merged;
+        }
+    }
 
     // 10. Strip native .so libraries + collect assets (the libraries were gathered before resources)
     if (opts.strip_native_libs) {
@@ -2615,29 +3536,49 @@ pub fn buildAndroidWorkspace(
             if (native_libs.items.len > already_stripped_count) {
                 var strip_targets: std.ArrayList(ndk_cmake.StripTarget) = .empty;
                 for (already_stripped_count..native_libs.items.len) |idx| {
+                    var keep_unstripped = false;
+                    for (app.android.packaging.do_not_strip) |dns| {
+                        if (apk_packager.antMatch(dns, native_libs.items[idx].archive_path)) {
+                            keep_unstripped = true;
+                            break;
+                        }
+                    }
+                    if (keep_unstripped) continue;
                     try strip_targets.append(a, .{
                         .archive_path = native_libs.items[idx].archive_path,
                         .src_path = native_libs.items[idx].file_path,
                         .in_place = idx >= aar_jni_start, // ONLY scratch AAR libs are stripped in-place
                     });
                 }
-                const jni_stripped_dir = try scratch.subDir("jni-stripped");
-                defer gpa.free(jni_stripped_dir);
-                progress.step(":app:stripNativeLibs");
-                const t_st0 = Io.Clock.awake.now(io);
-                const stripped_paths = try ndk_cmake.stripNativeLibsParallel(
-                    gpa,
-                    io,
-                    strip_bin,
-                    strip_targets.items,
-                    jni_stripped_dir,
-                    opts.max_jobs,
-                    build_metrics,
-                );
-                defer fs_util.freeStringList(gpa, stripped_paths);
-                if (build_metrics) |m| m.recordTask(":app:stripNativeLibs", .executed, t_st0.untilNow(io, .awake).toMilliseconds(), null) catch {};
-                for (stripped_paths, 0..) |sp, rel_idx| {
-                    native_libs.items[already_stripped_count + rel_idx].file_path = try a.dupe(u8, sp);
+                if (strip_targets.items.len > 0) {
+                    const jni_stripped_dir = try scratch.subDir("jni-stripped");
+                    defer gpa.free(jni_stripped_dir);
+                    progress.step(":app:stripNativeLibs");
+                    const t_st0 = Io.Clock.awake.now(io);
+                    const stripped_paths = try ndk_cmake.stripNativeLibsParallel(
+                        gpa,
+                        io,
+                        strip_bin,
+                        strip_targets.items,
+                        jni_stripped_dir,
+                        opts.max_jobs,
+                        build_metrics,
+                    );
+                    defer fs_util.freeStringList(gpa, stripped_paths);
+                    if (build_metrics) |m| m.recordTask(":app:stripNativeLibs", .executed, t_st0.untilNow(io, .awake).toMilliseconds(), null) catch {};
+                    var si: usize = 0;
+                    for (already_stripped_count..native_libs.items.len) |idx| {
+                        var keep_unstripped = false;
+                        for (app.android.packaging.do_not_strip) |dns| {
+                            if (apk_packager.antMatch(dns, native_libs.items[idx].archive_path)) {
+                                keep_unstripped = true;
+                                break;
+                            }
+                        }
+                        if (keep_unstripped) continue;
+                        native_libs.items[idx].file_path = try a.dupe(u8, stripped_paths[si]);
+                        si += 1;
+                    }
                 }
             }
         }
@@ -2673,17 +3614,20 @@ pub fn buildAndroidWorkspace(
     }
     var pack_opts: apk_packager.PackageApkOptions = .{
         .ap_path = ap_path,
-        .dex_files = dex_res.dex_files,
+        .dex_files = all_dex_files.items,
         .native_libs = native_libs.items,
         .assets_dirs = assets_dirs.items,
         .resource_jars = resource_jars.items,
         .resource_dirs = resource_dirs.items,
         .output_unsigned_apk_path = unsigned_apk,
-        .compress_dex = opts.compress_dex,
+        .compress_dex = app.android.packaging.dex_use_legacy_packaging orelse opts.compress_dex,
         .compress_assets = opts.compress_dex,
+        .compress_native_libs = app.android.packaging.jni_use_legacy_packaging orelse false,
         .release_compression = !is_debug,
         .bundle_module = opts.bundle,
         .excludes = app.android.packaging_excludes,
+        .merges = app.android.packaging.merges,
+        .no_compress_exts = app.android.android_resources.no_compress,
     };
     // `splits.abi` gives one APK per ABI (and a universal one if asked); a bundle splits by itself.
     var targets: std.ArrayList(SplitTarget) = .empty;
@@ -2727,9 +3671,151 @@ pub fn buildAndroidWorkspace(
     }
     fs_util.deleteFileIfExists(io, ap_path) catch {};
 
-    // 11b. `.aab`: bundletool turns the base module zip into an unsigned bundle
+    // 11b. `.aab`: build optional dynamic feature / asset pack module zips, then bundletool
     var unsigned_out: []const u8 = targets.items[0].unsigned;
     if (opts.bundle) {
+        var extra_bundle_zips: std.ArrayList([]const u8) = .empty;
+        for (app.android.dynamic_features) |df_path| {
+            const df_proj = ws.findProject(df_path) orelse continue;
+            const df_work = try fs_util.path.join(a, &.{ scratch.root_dir, "dyn", df_proj.name });
+            try fs_util.createDirPath(io, df_work);
+            const df_ns = df_proj.android.namespace orelse try std.fmt.allocPrint(a, "{s}.{s}", .{ application_id, df_proj.name });
+            const df_mf = try fs_util.path.join(a, &.{ df_proj.dir, "src", "main", "AndroidManifest.xml" });
+            const df_mf_out = try fs_util.path.join(a, &.{ df_work, "AndroidManifest.xml" });
+            if (fs_util.fileExists(io, df_mf)) {
+                try manifest_merger.mergeManifests(gpa, io, .{
+                    .app_manifest_path = df_mf,
+                    .application_id = application_id,
+                    .namespace = df_ns,
+                    .min_sdk = min_sdk,
+                    .target_sdk = target_sdk,
+                    .output_path = df_mf_out,
+                });
+            } else {
+                try fs_util.writeFileAtomic(gpa, io, df_mf_out, try std.fmt.allocPrint(a,
+                    \\<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:dist="http://schemas.android.com/apk/distribution" package="{s}" split="{s}">
+                    \\  <dist:module dist:instant="false" dist:title="{s}"><dist:delivery><dist:on-demand/></dist:delivery><dist:fusing dist:include="true"/></dist:module>
+                    \\</manifest>
+                , .{ application_id, df_proj.name, df_proj.name }));
+            }
+            const df_ap = try fs_util.path.join(a, &.{ df_work, "feat.proto.ap_" });
+            const df_res_dir = try fs_util.path.join(a, &.{ df_proj.dir, "src", "main", "res" });
+            var df_res_in: std.ArrayList(resources.ResourceDirInput) = .empty;
+            if (fs_util.dirExists(io, df_res_dir)) try df_res_in.append(a, .{ .dir_path = df_res_dir, .label = df_proj.name });
+            const df_r_out = try resources.compileAndLinkResources(gpa, io, .{
+                .sdk = &sdk,
+                .res_dirs = df_res_in.items,
+                .merged_manifest_path = df_mf_out,
+                .application_package = df_ns,
+                .min_sdk = min_sdk,
+                .target_sdk = target_sdk,
+                .debug = is_debug,
+                .scratch_dir = try fs_util.path.join(a, &.{ df_work, "flat" }),
+                .output_ap_path = df_ap,
+                .output_r_java_dir = try fs_util.path.join(a, &.{ df_work, "r_java" }),
+                .proto_format = true,
+                .argfile_path = try fs_util.path.join(a, &.{ df_work, "aapt.args" }),
+                .max_jobs = opts.max_jobs,
+            }, build_metrics);
+            defer gpa.free(df_r_out.output);
+            if (!df_r_out.success) return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "dynamic feature {s} aapt2 failed:\n{s}", .{ df_path, df_r_out.output }) };
+
+            var df_kt: std.ArrayList([]const u8) = .empty;
+            var df_java: std.ArrayList([]const u8) = .empty;
+            for (try appSourceDirsWithOverrides(a, df_proj.dir, v.source_sets, df_proj.android.source_sets)) |sd| {
+                try collectKtAndJava(a, gpa, io, sd, &df_kt, &df_java);
+            }
+            var df_dex_files: []const []const u8 = &.{};
+            if (df_kt.items.len > 0 or df_java.items.len > 0) {
+                const df_cls = try fs_util.path.join(a, &.{ df_work, "cls" });
+                const df_cp = try buildCompileClasspath(a, sdk.android_jar, compile_class_dirs.items, all_dep_jars_and_aars.items);
+                if (try compileSources(a, gpa, io, toolchains, .{
+                    .name = df_proj.name,
+                    .kt = df_kt.items,
+                    .java = df_java.items,
+                    .out_dir = df_cls,
+                    .classpath = df_cp,
+                    .friends = compile_class_dirs.items,
+                    .plugin_jars = app_plugin_jars,
+                    .plugin_options = app_plugins.options,
+                    .jvm_target = df_proj.kotlin.jvm_target orelse "17",
+                    .work_dir = df_work,
+                    .cwd = df_proj.dir,
+                }, opts, effective_kotlin_ver, kotlin_eph_dir, needs_exact_kotlin, cas, build_metrics)) |msg| {
+                    return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "dynamic feature {s} compile failed:\n{s}", .{ df_path, msg }) };
+                }
+                const df_dex_dir = try fs_util.path.join(a, &.{ df_work, "dex" });
+                var df_d8 = try dex.compileToDex(gpa, io, .{
+                    .java_path = toolchains.java.java_path,
+                    .sdk = &sdk,
+                    .min_sdk = min_sdk,
+                    .debug = is_debug,
+                    .input_jars_and_dirs = &.{df_cls},
+                    .classpath_jars = df_cp,
+                    .output_dex_dir = df_dex_dir,
+                    .scratch_dir = try fs_util.path.join(a, &.{ df_work, "d8-s" }),
+                    .cwd = df_proj.dir,
+                }, build_metrics);
+                if (!df_d8.success) {
+                    const em = try std.fmt.allocPrint(gpa, "dynamic feature {s} D8 failed:\n{s}", .{ df_path, df_d8.output });
+                    df_d8.deinit(gpa);
+                    return .{ .gpa = gpa, .success = false, .error_msg = em };
+                }
+                const df_mut = try a.alloc([]const u8, df_d8.dex_files.len);
+                for (df_d8.dex_files, 0..) |dp, di| {
+                    df_mut[di] = try a.dupe(u8, dp);
+                }
+                df_dex_files = df_mut;
+                df_d8.deinit(gpa);
+            }
+            const df_assets = try fs_util.path.join(a, &.{ df_proj.dir, "src", "main", "assets" });
+            var df_assets_in: std.ArrayList(apk_packager.AssetsDirInput) = .empty;
+            if (aar_mod.dirHasAnyFile(gpa, io, df_assets)) try df_assets_in.append(a, .{ .dir_path = df_assets });
+            const df_zip = try fs_util.path.join(a, &.{ scratch.root_dir, try std.fmt.allocPrint(a, "{s}.zip", .{df_proj.name}) });
+            try apk_packager.packageAlignedApk(gpa, io, .{
+                .ap_path = df_ap,
+                .dex_files = df_dex_files,
+                .assets_dirs = df_assets_in.items,
+                .bundle_module = true,
+                .output_unsigned_apk_path = df_zip,
+            });
+            try extra_bundle_zips.append(a, df_zip);
+        }
+
+        for (app.android.asset_packs) |ap_proj_path| {
+            const ap_proj = ws.findProject(ap_proj_path) orelse continue;
+            const pack_name = ap_proj.android.asset_pack_name orelse ap_proj.name;
+            const ap_work = try fs_util.path.join(a, &.{ scratch.root_dir, "apack", pack_name });
+            try fs_util.createDirPath(io, ap_work);
+            const ap_mf = try fs_util.path.join(a, &.{ ap_work, "AndroidManifest.xml" });
+            try fs_util.writeFileAtomic(gpa, io, ap_mf, try std.fmt.allocPrint(a,
+                \\<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:dist="http://schemas.android.com/apk/distribution" package="{s}.{s}" split="{s}">
+                \\  <dist:module dist:type="asset-pack"><dist:delivery><dist:{s}/></dist:delivery><dist:fusing dist:include="true"/></dist:module>
+                \\</manifest>
+            , .{ application_id, pack_name, pack_name, ap_proj.android.asset_pack_delivery }));
+            const ap_proto = try fs_util.path.join(a, &.{ ap_work, "pack.proto.ap_" });
+            const lk = try std.process.run(gpa, io, .{
+                .argv = &.{ sdk.aapt2_path, "link", "--proto-format", "-I", sdk.android_jar, "--manifest", ap_mf, "-o", ap_proto },
+            });
+            defer {
+                gpa.free(lk.stdout);
+                gpa.free(lk.stderr);
+            }
+            if (!lk.term.success()) return .{ .gpa = gpa, .success = false, .error_msg = try std.fmt.allocPrint(gpa, "asset pack {s} aapt2 failed:\n{s}", .{ pack_name, lk.stderr }) };
+            const ap_assets = try fs_util.path.join(a, &.{ ap_proj.dir, "src", "main", "assets" });
+            var ap_assets_in: std.ArrayList(apk_packager.AssetsDirInput) = .empty;
+            if (aar_mod.dirHasAnyFile(gpa, io, ap_assets)) try ap_assets_in.append(a, .{ .dir_path = ap_assets });
+            const ap_zip = try fs_util.path.join(a, &.{ scratch.root_dir, try std.fmt.allocPrint(a, "{s}.zip", .{pack_name}) });
+            try apk_packager.packageAlignedApk(gpa, io, .{
+                .ap_path = ap_proto,
+                .dex_files = &.{},
+                .assets_dirs = ap_assets_in.items,
+                .bundle_module = true,
+                .output_unsigned_apk_path = ap_zip,
+            });
+            try extra_bundle_zips.append(a, ap_zip);
+        }
+
         const bundle_scratch = try scratch.subDir("bundle");
         defer gpa.free(bundle_scratch);
         unsigned_out = try fs_util.path.join(a, &.{ scratch.root_dir, "app-unsigned.aab" });
@@ -2738,9 +3824,12 @@ pub fn buildAndroidWorkspace(
         const bn_out = try bundle_mod.buildBundle(gpa, io, .{
             .java_path = toolchains.java.java_path,
             .module_zip_path = unsigned_apk,
+            .extra_module_zips = extra_bundle_zips.items,
             .output_aab_path = unsigned_out,
             .mapping_path = if (enable_r8) mapping_path else null,
             .profile_dir = if (profile != null) profile_dir else null,
+            .bundle_cfg = app.android.bundle,
+            .jni_use_legacy_packaging = app.android.packaging.jni_use_legacy_packaging,
             .scratch_dir = bundle_scratch,
             .cas = if (opts.storage_mode == .ephemeral) null else cas,
             .repos = all_repos.items,
@@ -2797,6 +3886,10 @@ pub fn buildAndroidWorkspace(
         .key_alias = key_alias,
         .ks_pass_spec = ks_pass_spec,
         .key_pass_spec = key_pass_spec,
+        .enable_v1 = sign_enable_v1,
+        .enable_v2 = sign_enable_v2,
+        .enable_v3 = sign_enable_v3,
+        .enable_v4 = sign_enable_v4,
         .environ_map = if (signer_env) |*m| m else null,
         .scratch_dir = sign_scratch,
         .home_dir = home_dir,
@@ -2932,7 +4025,8 @@ fn parseU32Or(raw: ?[]const u8, default_val: u32) u32 {
         trimmed["android-".len..]
     else
         trimmed;
-    return std.fmt.parseInt(u32, stripped, 10) catch default_val;
+    const major = if (std.mem.indexOfScalar(u8, stripped, '.')) |dot| stripped[0..dot] else stripped;
+    return std.fmt.parseInt(u32, major, 10) catch default_val;
 }
 
 fn appendUniqueRepo(a: Allocator, list: *std.ArrayList(model.RepoSpec), r: model.RepoSpec) !void {
@@ -3099,6 +4193,8 @@ fn compileLocalModuleOnce(
     mod_cls_dir: []const u8,
     mod_cp: []const []const u8,
     processing: Processing,
+    worker_cache_dir: ?[]const u8,
+    env_map: ?*const std.process.Environ.Map,
     build_metrics: ?*metrics.BuildMetrics,
 ) !?[]u8 {
     if (mod_kt.len > 0) {
@@ -3110,8 +4206,16 @@ fn compileLocalModuleOnce(
             .argfile_path = try fs_util.path.join(a, &.{ gen_dir, try std.fmt.allocPrint(a, "kt_{d}.args", .{m_idx}) }),
             .classpath = mod_cp,
             .jvm_target = jvm_target,
+            .language_version = processing.language_version,
+            .api_version = processing.api_version,
+            .all_warnings_as_errors = processing.all_warnings_as_errors,
+            .explicit_api_mode = processing.explicit_api_mode,
+            .opt_in = processing.opt_in,
+            .free_compiler_args = processing.free_compiler_args,
             .plugin_jars = processing.plugin_jars,
             .plugin_options = processing.plugin_options,
+            .worker_cache_dir = worker_cache_dir,
+            .env_map = env_map,
             .cwd = app_dir,
         }, build_metrics);
         defer gpa.free(kc_out.output);
