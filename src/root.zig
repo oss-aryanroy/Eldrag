@@ -4,6 +4,7 @@ pub const hash = @import("hash.zig");
 pub const diagnostics = @import("diagnostics.zig");
 pub const metrics = @import("metrics.zig");
 pub const progress = @import("progress.zig");
+pub const watch = @import("watch.zig");
 
 pub const cache = struct {
     pub const index = @import("cache/index.zig");
@@ -24,6 +25,7 @@ pub const deps = struct {
     pub const gradle_module = @import("deps/gradle_module.zig");
     pub const resolver = @import("deps/resolver.zig");
     pub const lockfile = @import("deps/lockfile.zig");
+    pub const maven_settings = @import("deps/maven_settings.zig");
 };
 
 pub const engine = struct {
@@ -37,12 +39,14 @@ pub const toolchain = struct {
     pub const interface = @import("toolchain/interface.zig");
     pub const java = @import("toolchain/java.zig");
     pub const kotlin = @import("toolchain/kotlin.zig");
+    pub const kotlin_worker = @import("toolchain/kotlin_worker.zig");
     pub const gradle_bridge = @import("toolchain/gradle_bridge.zig");
 };
 
 pub const android = struct {
     pub const sdk = @import("android/sdk.zig");
     pub const aar = @import("android/aar.zig");
+    pub const aar_packager = @import("android/aar_packager.zig");
     pub const signing = @import("android/signing.zig");
     pub const variant = @import("android/variant.zig");
     pub const codegen = @import("android/codegen.zig");
@@ -58,6 +62,8 @@ pub const android = struct {
     pub const resources = @import("android/resources.zig");
     pub const prefab = @import("android/prefab.zig");
     pub const ndk_cmake = @import("android/ndk_cmake.zig");
+    pub const plugins = @import("android/plugins.zig");
+    pub const sqldelight = @import("android/sqldelight.zig");
     pub const ksp = @import("android/ksp.zig");
     pub const react_native = @import("android/react_native.zig");
     pub const dex = @import("android/dex.zig");
@@ -68,6 +74,7 @@ pub const android = struct {
 
 pub const build_planner = @import("build_planner.zig");
 pub const publish = @import("publish.zig");
+pub const bsp = @import("bsp.zig");
 
 test {
     _ = fs_util;
@@ -76,6 +83,7 @@ test {
     _ = diagnostics;
     _ = metrics;
     _ = progress;
+    _ = watch;
     _ = cache.index;
     _ = cache.cas;
     _ = cache.fingerprint;
@@ -88,6 +96,7 @@ test {
     _ = deps.gradle_module;
     _ = deps.resolver;
     _ = deps.lockfile;
+    _ = deps.maven_settings;
     _ = engine.dag;
     _ = engine.scheduler;
     _ = toolchain.jar_writer;
@@ -95,9 +104,11 @@ test {
     _ = toolchain.interface;
     _ = toolchain.java;
     _ = toolchain.kotlin;
+    _ = toolchain.kotlin_worker;
     _ = toolchain.gradle_bridge;
     _ = android.sdk;
     _ = android.aar;
+    _ = android.aar_packager;
     _ = android.signing;
     _ = android.variant;
     _ = android.codegen;
@@ -111,6 +122,8 @@ test {
     _ = android.task_cache;
     _ = android.manifest_merger;
     _ = android.resources;
+    _ = android.plugins;
+    _ = android.sqldelight;
     _ = android.prefab;
     _ = android.ndk_cmake;
     _ = android.ksp;
@@ -121,4 +134,5 @@ test {
     _ = android.pipeline;
     _ = build_planner;
     _ = publish;
+    _ = bsp;
 }

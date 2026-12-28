@@ -25,8 +25,13 @@ const Command = enum {
     run_app,
     tasks,
     deps,
+    dependency_insight,
+    init,
+    wrapper,
     inspect,
     cache_cmd,
+    bsp,
+    bsp_init,
     version,
     help,
 };
@@ -43,6 +48,7 @@ const CliConfig = struct {
     command: Command = .build,
     cache_sub: CacheSubcommand = .stats,
     project_dir: []const u8 = ".",
+    project_dir_explicit: bool = false,
     eldrag_home: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     cache_max_bytes: ?u64 = null,
@@ -50,6 +56,11 @@ const CliConfig = struct {
     no_cache: bool = false,
     rerun_tasks: bool = false,
     offline: bool = false,
+    dry_run: bool = false,
+    refresh_dependencies: bool = false,
+    write_locks: bool = false,
+    init_type: []const u8 = "java-application",
+    watch: bool = false,
     remote_cache_url: ?[]const u8 = null,
     remote_cache_push: bool = false,
     keep_going: bool = false,
@@ -85,6 +96,9 @@ const CliConfig = struct {
     repair: bool = false,
     gc_max_bytes: ?u64 = null,
     positional: std.ArrayList([]const u8) = .empty,
+    exclude_tasks: std.ArrayList([]const u8) = .empty,
+    project_properties: std.ArrayList(model.KeyValPair) = .empty,
+    init_scripts: std.ArrayList([]const u8) = .empty,
     test_filters: std.ArrayList([]const u8) = .empty,
     run_args: std.ArrayList([]const u8) = .empty,
 
@@ -92,6 +106,9 @@ const CliConfig = struct {
         self.proguard_files.deinit(gpa);
         self.build_config_env_specs.deinit(gpa);
         self.positional.deinit(gpa);
+        self.exclude_tasks.deinit(gpa);
+        self.project_properties.deinit(gpa);
+        self.init_scripts.deinit(gpa);
         self.test_filters.deinit(gpa);
         self.run_args.deinit(gpa);
     }
@@ -127,6 +144,7 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cfg.project_dir = args[i];
+            cfg.project_dir_explicit = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) {
@@ -179,6 +197,72 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
         }
         if (std.mem.eql(u8, arg, "--offline")) {
             cfg.offline = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-x") or std.mem.eql(u8, arg, "--exclude-task")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            try cfg.exclude_tasks.append(gpa, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--exclude-task=")) {
+            try cfg.exclude_tasks.append(gpa, arg["--exclude-task=".len..]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--dry-run")) {
+            cfg.dry_run = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--refresh-dependencies")) {
+            cfg.refresh_dependencies = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--write-locks")) {
+            cfg.write_locks = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--type")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cfg.init_type = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--type=")) {
+            cfg.init_type = arg["--type=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--watch") or std.mem.eql(u8, arg, "--continuous") or std.mem.eql(u8, arg, "-t")) {
+            cfg.watch = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "--init-script")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            try cfg.init_scripts.append(gpa, args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--init-script=")) {
+            try cfg.init_scripts.append(gpa, arg["--init-script=".len..]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-P")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            const kv = args[i];
+            if (std.mem.indexOfScalar(u8, kv, '=')) |eq| {
+                try cfg.project_properties.append(gpa, .{ .key = kv[0..eq], .val = kv[eq + 1 ..] });
+            } else {
+                try cfg.project_properties.append(gpa, .{ .key = kv, .val = "" });
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-P") and arg.len > 2) {
+            const kv = arg[2..];
+            if (std.mem.indexOfScalar(u8, kv, '=')) |eq| {
+                try cfg.project_properties.append(gpa, .{ .key = kv[0..eq], .val = kv[eq + 1 ..] });
+            } else {
+                try cfg.project_properties.append(gpa, .{ .key = kv, .val = "" });
+            }
             continue;
         }
         if (std.mem.eql(u8, arg, "--tests")) {
@@ -379,6 +463,15 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
             } else if (std.mem.eql(u8, arg, "deps")) {
                 cfg.command = .deps;
                 continue;
+            } else if (std.mem.eql(u8, arg, "dependencyInsight")) {
+                cfg.command = .dependency_insight;
+                continue;
+            } else if (std.mem.eql(u8, arg, "init")) {
+                cfg.command = .init;
+                continue;
+            } else if (std.mem.eql(u8, arg, "wrapper")) {
+                cfg.command = .wrapper;
+                continue;
             } else if (std.mem.eql(u8, arg, "inspect")) {
                 cfg.command = .inspect;
                 continue;
@@ -389,6 +482,12 @@ fn parseCliArgs(gpa: Allocator, args: []const []const u8) !CliConfig {
                     const sub = args[i];
                     if (std.mem.eql(u8, sub, "stats")) cfg.cache_sub = .stats else if (std.mem.eql(u8, sub, "list")) cfg.cache_sub = .list else if (std.mem.eql(u8, sub, "gc")) cfg.cache_sub = .gc else if (std.mem.eql(u8, sub, "verify")) cfg.cache_sub = .verify else if (std.mem.eql(u8, sub, "clean")) cfg.cache_sub = .clean else return error.UnknownCacheSubcommand;
                 }
+                continue;
+            } else if (std.mem.eql(u8, arg, "bsp")) {
+                cfg.command = .bsp;
+                continue;
+            } else if (std.mem.eql(u8, arg, "bsp-init")) {
+                cfg.command = .bsp_init;
                 continue;
             } else if (std.mem.eql(u8, arg, "version")) {
                 cfg.command = .version;
@@ -457,7 +556,32 @@ fn runCli(init: std.process.Init) !u8 {
             try stdout.flush();
             return 0;
         },
+        .init => {
+            const rc = try handleInitCommand(gpa, io, &cfg, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return rc;
+        },
+        .wrapper => {
+            const rc = try handleWrapperCommand(gpa, io, &cfg, stdout);
+            try stdout.flush();
+            return rc;
+        },
         else => {},
+    }
+
+    var discovered_root: ?[]u8 = null;
+    defer if (discovered_root) |dr| gpa.free(dr);
+    var launch_cwd: ?[]u8 = null;
+    defer if (launch_cwd) |lc| gpa.free(lc);
+    if (!cfg.project_dir_explicit and cfg.command != .cache_cmd) {
+        if (fs_util.realPathAlloc(gpa, io, cfg.project_dir) catch null) |cwd_abs| {
+            launch_cwd = cwd_abs;
+            if (try findWorkspaceRootUpward(gpa, io, cwd_abs)) |found_root| {
+                discovered_root = found_root;
+                cfg.project_dir = found_root;
+            }
+        }
     }
 
     setBuildSalt(gpa, io);
@@ -476,13 +600,89 @@ fn runCli(init: std.process.Init) !u8 {
         return rc;
     }
 
+    if (cfg.command == .bsp_init) {
+        const ws_root = try fs_util.realPathAlloc(gpa, io, cfg.project_dir);
+        defer gpa.free(ws_root);
+        const exe_path = try std.process.executablePathAlloc(io, gpa);
+        defer gpa.free(exe_path);
+        const conn_path = try eldrag.bsp.writeConnectionFile(gpa, io, ws_root, exe_path, eldrag_version);
+        defer gpa.free(conn_path);
+        try stdout.print("Wrote BSP 2.1 connection file: {s}\n", .{conn_path});
+        try stdout.flush();
+        return 0;
+    }
+
+    if (cfg.command == .bsp) {
+        // Keep stdout strictly reserved for Content-Length JSON-RPC frames.
+        eldrag.progress.init(io, init.environ_map, .plain, true, false);
+        defer eldrag.progress.deinit();
+        var in_buf: [8192]u8 = undefined;
+        var in_fr = Io.File.stdin().readerStreaming(io, &in_buf);
+        const rc = try eldrag.bsp.serve(gpa, io, &in_fr.interface, stdout, .{
+            .project_dir = cfg.project_dir,
+            .cache_dir = cache_dir,
+            .eldrag_version = eldrag_version,
+            .local_m2_dir = local_m2,
+            .env_map = init.environ_map,
+            .cli_props = cfg.project_properties.items,
+            .offline = cfg.offline,
+        });
+        try stdout.flush();
+        return rc;
+    }
+
+    if (cfg.watch and cfg.command == .build) {
+        var first_rc = try runWorkspaceCommand(init, &cfg, launch_cwd, cache_dir, local_m2, stdout, stderr);
+        try stdout.flush();
+        try stderr.flush();
+        const watch_root = try fs_util.realPathAlloc(gpa, io, cfg.project_dir);
+        defer gpa.free(watch_root);
+        var snap = try eldrag.watch.takeSnapshot(gpa, io, watch_root);
+        defer snap.deinit();
+        while (true) {
+            if (!cfg.quiet) {
+                try stdout.print("\n[eldrag] Watching {s} for changes (Ctrl-C to stop)...\n", .{watch_root});
+                try stdout.flush();
+            }
+            const ev = eldrag.watch.waitForChange(gpa, io, watch_root, &snap, 300, 150) catch break;
+            snap.deinit();
+            snap = ev.snapshot;
+            defer eldrag.fs_util.freeStringList(gpa, ev.changed);
+            if (!cfg.quiet and ev.changed.len > 0) {
+                try stdout.print("[eldrag] Change detected ({s}", .{ev.changed[0]});
+                if (ev.changed.len > 1) try stdout.print(" +{d} more", .{ev.changed.len - 1});
+                try stdout.writeAll(") — rebuilding...\n");
+                try stdout.flush();
+            }
+            first_rc = runWorkspaceCommand(init, &cfg, launch_cwd, cache_dir, local_m2, stdout, stderr) catch 1;
+            try stdout.flush();
+            try stderr.flush();
+        }
+        return first_rc;
+    }
+
+    return runWorkspaceCommand(init, &cfg, launch_cwd, cache_dir, local_m2, stdout, stderr);
+}
+
+fn runWorkspaceCommand(
+    init: std.process.Init,
+    cfg: *const CliConfig,
+    launch_cwd: ?[]const u8,
+    cache_dir: []const u8,
+    local_m2: ?[]const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+
     var build_metrics = metrics.BuildMetrics.init(gpa, io);
     defer build_metrics.deinit();
 
     var diags = diagnostics.DiagnosticBag.init(gpa);
     defer diags.deinit();
 
-    var ws = manifest.loadWorkspace(gpa, io, cfg.project_dir, &diags, init.environ_map) catch |err| {
+    var ws = manifest.loadWorkspaceWithOptions(gpa, io, cfg.project_dir, &diags, init.environ_map, cfg.project_properties.items, cfg.init_scripts.items) catch |err| {
         try diags.writeAll(stderr);
         try stderr.flush();
         return if (err == error.NoBuildFileFound) 1 else err;
@@ -493,7 +693,7 @@ fn runCli(init: std.process.Init) !u8 {
     defer auth_arena.deinit();
     defer eldrag.deps.resolver.repo_auth = &.{};
     eldrag.deps.resolver.repo_auth = try repositoryAuth(auth_arena.allocator(), io, init.environ_map, &ws, stderr);
-    const remote_cache = try remoteCache(auth_arena.allocator(), io, init.environ_map, &ws, &cfg);
+    const remote_cache = try remoteCache(auth_arena.allocator(), io, init.environ_map, &ws, cfg);
     try stderr.flush();
 
     var compat_report = try gradle_bridge.analyzeWorkspaceCompatibility(gpa, &ws);
@@ -517,6 +717,72 @@ fn runCli(init: std.process.Init) !u8 {
     if (diags.items.items.len > 0 and !cfg.quiet and cfg.verbose) {
         try diags.writeAll(stderr);
         try stderr.flush();
+    }
+
+    // Standalone Android Library (.aar) build/publish OR explicit :lib:publish / :lib:assemble<V>
+    if (cfg.command == .build and !cfg.use_gradle_bridge) {
+        const lib_target = try pickAndroidLibraryTask(gpa, &ws, cfg.positional.items, cfg.release_build);
+        if (lib_target) |lt| {
+            defer gpa.free(lt.flavors);
+            var cas_opt: ?cas_mod.CacheStore = if (cfg.storage_mode != .ephemeral) blk: {
+                var c = try cas_mod.CacheStore.init(gpa, io, cache_dir, cfg.cache_max_bytes);
+                c.setMetrics(&build_metrics);
+                break :blk c;
+            } else null;
+            defer if (cas_opt) |*c| c.deinit();
+            const cas_ptr: ?*cas_mod.CacheStore = if (cas_opt) |*c| c else null;
+            var toolchains = try iface.ToolchainRegistry.discoverJava(gpa, io, init.environ_map, &build_metrics, cas_ptr);
+            defer toolchains.deinit();
+
+            try stdout.flush();
+            eldrag.progress.init(io, init.environ_map, cfg.console, cfg.quiet, cfg.verbose);
+            defer eldrag.progress.deinit();
+            var lres = try eldrag.android.aar_packager.buildAndroidLibraryAar(
+                gpa,
+                io,
+                &ws,
+                &ws.projects.items[lt.proj_idx],
+                cas_ptr,
+                init.environ_map,
+                &toolchains,
+                &build_metrics,
+                stdout,
+                .{
+                    .storage_mode = cfg.storage_mode,
+                    .build_type = lt.build_type,
+                    .flavors = lt.flavors,
+                    .output_override = cfg.output_path,
+                    .publish_remote = lt.publish_remote,
+                    .publish_local = lt.publish_local,
+                    .kotlinc_override = cfg.kotlinc_path,
+                    .local_m2_dir = local_m2,
+                    .max_jobs = cfg.jobs,
+                    .offline = cfg.offline,
+                    .quiet = cfg.quiet,
+                },
+            );
+            defer lres.deinit();
+            build_metrics.finish();
+            eldrag.progress.stop();
+            if (!lres.success) {
+                try stderr.print("\n{s}FAILURE:{s} {s}\n", .{ paint(.red), unpaint(), lres.error_msg orelse "Android library build failed" });
+                try printBuildFailed(stderr, build_metrics.wallDurationMs());
+                try stdout.flush();
+                try stderr.flush();
+                return 1;
+            }
+            if (!cfg.quiet and lres.aar_path.len > 0) {
+                try stdout.print("  Output: {s} ({d:.2} MiB, sha256:{s}..)\n", .{
+                    lres.aar_path,
+                    @as(f64, @floatFromInt(lres.aar_size)) / (1024.0 * 1024.0),
+                    lres.aar_sha256[0..12],
+                });
+                try printBuildSuccessful(stdout, build_metrics.wallDurationMs(), "native Android library, {s}", .{cfg.storage_mode.label()});
+            }
+            try stdout.flush();
+            try stderr.flush();
+            return 0;
+        }
     }
 
     const is_native_android = (cfg.command == .build) and !cfg.use_gradle_bridge and gradle_bridge.canBuildNativelyAndroid(&ws);
@@ -672,6 +938,7 @@ fn runCli(init: std.process.Init) !u8 {
                     .ks_pass_spec = ks_pass_spec_buf,
                     .key_pass_spec = key_pass_spec_buf,
                     .native_symbols_out_dir = cfg.native_symbols_out_dir,
+                    .use_kotlin_worker = true,
                 },
             );
             defer ares.deinit();
@@ -740,8 +1007,42 @@ fn runCli(init: std.process.Init) !u8 {
     var toolchains = try iface.ToolchainRegistry.discoverJava(gpa, io, init.environ_map, &build_metrics, &cas);
     defer toolchains.deinit();
 
+    // Tier 2 / Tier 3 routing for imperative Gradle builds
+    var hydrated_ws_opt: ?model.WorkspaceConfig = null;
+    defer if (hydrated_ws_opt) |*hw| hw.deinit();
+
+    if (cfg.command == .build and compat_report.overall == .partial_with_bridge and !cfg.use_gradle_bridge and !cfg.native_only) {
+        eldrag.progress.init(io, init.environ_map, cfg.console, cfg.quiet, cfg.verbose);
+        defer eldrag.progress.deinit();
+        if (try gradle_bridge.extractOrLoadCachedModel(
+            gpa,
+            io,
+            &ws,
+            &cas,
+            init.environ_map,
+            cfg.project_properties.items,
+            &build_metrics,
+            stdout,
+            .{
+                .selectors = if (cfg.positional.items.len > 0) cfg.positional.items else &.{"build"},
+                .no_cache = cfg.no_cache,
+                .rerun_tasks = cfg.rerun_tasks,
+                .offline = cfg.offline,
+                .quiet = cfg.quiet,
+                .project_properties = cfg.project_properties.items,
+            },
+        )) |model_val| {
+            var model_res = model_val;
+            defer model_res.deinit();
+            if (gradle_bridge.canBuildHydratedModelNatively(model_res.contract())) {
+                hydrated_ws_opt = try gradle_bridge.hydrateWorkspaceFromModel(gpa, io, &ws, model_res.contract());
+            }
+        }
+    }
+    const active_ws: *const model.WorkspaceConfig = if (hydrated_ws_opt) |*hw| hw else &ws;
+
     // Tier 2 / Tier 3 Ephemeral Bridge routing for React Native or imperative Gradle builds
-    if (cfg.command == .build and (compat_report.overall != .full_native or cfg.use_gradle_bridge)) {
+    if (hydrated_ws_opt == null and cfg.command == .build and (compat_report.overall != .full_native or cfg.use_gradle_bridge)) {
         if (cfg.native_only) {
             try stderr.writeAll("eldrag: --native-only set, refusing Tier 2/3 Gradle bridge fallback.\n\n");
             try gradle_bridge.writeCompatReport(&compat_report, stderr);
@@ -788,6 +1089,7 @@ fn runCli(init: std.process.Init) !u8 {
                 .rerun_tasks = cfg.rerun_tasks,
                 .offline = cfg.offline,
                 .quiet = cfg.quiet,
+                .project_properties = cfg.project_properties.items,
             },
         );
         defer bres.deinit();
@@ -836,7 +1138,7 @@ fn runCli(init: std.process.Init) !u8 {
     var needs_kotlin = false;
     var kotlin_ver: []const u8 = "2.1.20";
     var require_exact_kotlin = false;
-    for (ws.projects.items) |p| {
+    for (active_ws.projects.items) |p| {
         if (p.hasKotlin()) {
             needs_kotlin = true;
             kotlin_ver = p.kotlinVersion();
@@ -857,14 +1159,14 @@ fn runCli(init: std.process.Init) !u8 {
             .kotlin_version = kotlin_ver,
             .offline = cfg.offline,
             .require_exact_version = require_exact_kotlin,
-            .embeddable_only = usesCompilerPlugins(&ws),
+            .embeddable_only = usesCompilerPlugins(active_ws),
         }, &cas);
     }
 
     var plan = try planner.BuildPlan.create(
         gpa,
         io,
-        &ws,
+        active_ws,
         &cas,
         &app_cas,
         &stat_cache,
@@ -876,6 +1178,11 @@ fn runCli(init: std.process.Init) !u8 {
             .rerun_tasks = cfg.rerun_tasks,
             .test_filters = cfg.test_filters.items,
             .offline = cfg.offline,
+            .dry_run = cfg.dry_run,
+            .refresh_dependencies = cfg.refresh_dependencies,
+            .write_locks = cfg.write_locks,
+            .use_kotlin_worker = true,
+            .exclude_tasks = cfg.exclude_tasks.items,
             .conflict_strategy = cfg.conflict_strategy,
             .local_m2_dir = local_m2,
             .verbose = cfg.verbose,
@@ -905,7 +1212,14 @@ fn runCli(init: std.process.Init) !u8 {
     }
 
     if (cfg.command == .deps) {
-        const rc = try handleDepsCommand(gpa, &ws, &plan, &cfg, stdout, stderr);
+        const rc = try handleDepsCommand(gpa, &ws, &plan, cfg, stdout, stderr);
+        try stdout.flush();
+        try stderr.flush();
+        return rc;
+    }
+
+    if (cfg.command == .dependency_insight) {
+        const rc = try handleDependencyInsightCommand(gpa, &ws, &plan, cfg, stdout, stderr);
         try stdout.flush();
         try stderr.flush();
         return rc;
@@ -955,7 +1269,29 @@ fn runCli(init: std.process.Init) !u8 {
     }
 
     // Build / task execution command
-    const selectors: []const []const u8 = if (cfg.positional.items.len > 0) cfg.positional.items else &.{"build"};
+    const raw_selectors: []const []const u8 = if (cfg.positional.items.len > 0) cfg.positional.items else &.{"build"};
+    var scoped_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scoped_arena.deinit();
+    const selectors = try scopeSelectorsToLaunchDir(scoped_arena.allocator(), &ws, launch_cwd, raw_selectors);
+
+    if (cfg.dry_run) {
+        const selected = plan.graph.selectSubgraphWithExcludes(gpa, selectors, cfg.exclude_tasks.items) catch |err| {
+            if (err == error.UnknownTask) {
+                try stderr.writeAll("eldrag: unknown task selector. Run 'eldrag tasks' to see available tasks.\n");
+                try stderr.flush();
+                return 1;
+            }
+            return err;
+        };
+        defer gpa.free(selected);
+        for (selected) |tid| {
+            try stdout.print("{s} SKIPPED (dry-run)\n", .{plan.graph.nodes.items[tid].qualified_name});
+        }
+        eldrag.progress.stop();
+        if (!cfg.quiet) try printBuildSuccessful(stdout, 0, "dry-run: {d} task(s)", .{selected.len});
+        try stdout.flush();
+        return 0;
+    }
 
     var sum = plan.execute(
         selectors,
@@ -1056,6 +1392,270 @@ fn printGraph(plan: *const planner.BuildPlan, w: *Io.Writer) !void {
     try w.writeAll("}\n");
 }
 
+fn findWorkspaceRootUpward(gpa: Allocator, io: Io, start_dir: []const u8) !?[]u8 {
+    var cur = try gpa.dupe(u8, start_dir);
+    errdefer gpa.free(cur);
+    while (true) {
+        for ([_][]const u8{ "settings.gradle.kts", "settings.gradle", "eldrag.json" }) |marker| {
+            const p = try fs_util.path.join(gpa, &.{ cur, marker });
+            defer gpa.free(p);
+            if (fs_util.fileExists(io, p)) return cur;
+        }
+        const parent = fs_util.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, parent, cur)) break;
+        const next = try gpa.dupe(u8, parent);
+        gpa.free(cur);
+        cur = next;
+    }
+    gpa.free(cur);
+    return null;
+}
+
+fn scopeSelectorsToLaunchDir(
+    a: Allocator,
+    ws: *const model.WorkspaceConfig,
+    launch_cwd: ?[]const u8,
+    selectors: []const []const u8,
+) ![]const []const u8 {
+    const cwd = launch_cwd orelse return selectors;
+    const sub_path: ?[]const u8 = for (ws.projects.items) |*p| {
+        if (!std.mem.eql(u8, p.path, ":") and std.mem.eql(u8, p.dir, cwd)) break p.path;
+    } else null;
+    const prefix = sub_path orelse return selectors;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (selectors) |sel| {
+        if (std.mem.indexOfScalar(u8, sel, ':') != null) {
+            try out.append(a, sel);
+        } else {
+            try out.append(a, try std.fmt.allocPrint(a, "{s}:{s}", .{ prefix, sel }));
+        }
+    }
+    return out.items;
+}
+
+fn handleInitCommand(
+    gpa: Allocator,
+    io: Io,
+    cfg: *const CliConfig,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const dir = cfg.project_dir;
+    try fs_util.createDirPath(io, dir);
+    const base_name = fs_util.path.basename(dir);
+    const proj_name = if (base_name.len == 0 or std.mem.eql(u8, base_name, ".")) "demo" else base_name;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    if (std.mem.eql(u8, cfg.init_type, "java-application")) {
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "settings.gradle.kts" }), try std.fmt.allocPrint(a, "rootProject.name = \"{s}\"\n", .{proj_name}));
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "build.gradle.kts" }),
+            \\plugins {
+            \\    java
+            \\    application
+            \\}
+            \\
+            \\application {
+            \\    mainClass = "demo.App"
+            \\}
+            \\
+        );
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "src/main/java/demo/App.java" }),
+            \\package demo;
+            \\
+            \\public class App {
+            \\    public static void main(String[] args) {
+            \\        System.out.println("Hello from Eldrag!");
+            \\    }
+            \\}
+            \\
+        );
+    } else if (std.mem.eql(u8, cfg.init_type, "java-library")) {
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "settings.gradle.kts" }), try std.fmt.allocPrint(a, "rootProject.name = \"{s}\"\n", .{proj_name}));
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "build.gradle.kts" }),
+            \\plugins {
+            \\    `java-library`
+            \\}
+            \\
+        );
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "src/main/java/demo/Library.java" }),
+            \\package demo;
+            \\
+            \\public class Library {
+            \\    public boolean someLibraryMethod() {
+            \\        return true;
+            \\    }
+            \\}
+            \\
+        );
+    } else if (std.mem.eql(u8, cfg.init_type, "kotlin-application")) {
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "settings.gradle.kts" }), try std.fmt.allocPrint(a, "rootProject.name = \"{s}\"\n", .{proj_name}));
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "build.gradle.kts" }),
+            \\plugins {
+            \\    kotlin("jvm") version "2.1.20"
+            \\    application
+            \\}
+            \\
+            \\application {
+            \\    mainClass = "demo.AppKt"
+            \\}
+            \\
+        );
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "src/main/kotlin/demo/App.kt" }),
+            \\package demo
+            \\
+            \\fun main() {
+            \\    println("Hello from Eldrag Kotlin!")
+            \\}
+            \\
+        );
+    } else if (std.mem.eql(u8, cfg.init_type, "android-app")) {
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "settings.gradle.kts" }), try std.fmt.allocPrint(a, "rootProject.name = \"{s}\"\ninclude(\":app\")\n", .{proj_name}));
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "app/build.gradle.kts" }),
+            \\plugins {
+            \\    id("com.android.application")
+            \\}
+            \\
+            \\android {
+            \\    namespace = "com.example.app"
+            \\    compileSdk = 35
+            \\    defaultConfig {
+            \\        applicationId = "com.example.app"
+            \\        minSdk = 24
+            \\        targetSdk = 35
+            \\        versionCode = 1
+            \\        versionName = "1.0"
+            \\    }
+            \\}
+            \\
+        );
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "app/src/main/AndroidManifest.xml" }),
+            \\<?xml version="1.0" encoding="utf-8"?>
+            \\<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            \\    <application android:label="App">
+            \\        <activity android:name=".MainActivity" android:exported="true">
+            \\            <intent-filter>
+            \\                <action android:name="android.intent.action.MAIN" />
+            \\                <category android:name="android.intent.category.LAUNCHER" />
+            \\            </intent-filter>
+            \\        </activity>
+            \\    </application>
+            \\</manifest>
+            \\
+        );
+        try fs_util.writeFileAtomic(gpa, io, try fs_util.path.join(a, &.{ dir, "app/src/main/java/com/example/app/MainActivity.java" }),
+            \\package com.example.app;
+            \\
+            \\import android.app.Activity;
+            \\
+            \\public class MainActivity extends Activity {}
+            \\
+        );
+    } else {
+        try stderr.print("eldrag: unsupported --type '{s}' (expected java-application, java-library, kotlin-application, or android-app)\n", .{cfg.init_type});
+        return 1;
+    }
+
+    try stdout.print("Initialized {s} project in {s}\n", .{ cfg.init_type, dir });
+    return 0;
+}
+
+fn handleWrapperCommand(gpa: Allocator, io: Io, cfg: *const CliConfig, stdout: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = cfg.project_dir;
+    const props_p = try fs_util.path.join(a, &.{ dir, "gradle/wrapper/eldrag-wrapper.properties" });
+    try fs_util.writeFileAtomic(gpa, io, props_p, try std.fmt.allocPrint(a, "eldragVersion={s}\ndistributionBase=ELDRAG_USER_HOME\n", .{eldrag_version}));
+    const script_p = try fs_util.path.join(a, &.{ dir, "eldragw" });
+    try fs_util.writeFileAtomic(gpa, io, script_p,
+        \\#!/usr/bin/env sh
+        \\set -eu
+        \\if command -v eldrag >/dev/null 2>&1; then
+        \\  exec eldrag "$@"
+        \\fi
+        \\echo "eldragw: 'eldrag' binary not found on PATH" >&2
+        \\exit 127
+        \\
+    );
+    if (@import("builtin").os.tag != .windows) {
+        var f = try Io.Dir.cwd().openFile(io, script_p, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    try stdout.print("Generated wrapper: {s} and {s}\n", .{ script_p, props_p });
+    return 0;
+}
+
+fn handleDependencyInsightCommand(
+    gpa: Allocator,
+    ws: *const model.WorkspaceConfig,
+    plan: *planner.BuildPlan,
+    cfg: *const CliConfig,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (cfg.positional.items.len == 0) {
+        try stderr.writeAll("eldrag: dependencyInsight requires a dependency query substring (e.g. eldrag dependencyInsight guava)\n");
+        return 1;
+    }
+    const query = cfg.positional.items[0];
+    var selectors: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (selectors.items) |s| gpa.free(s);
+        selectors.deinit(gpa);
+    }
+    for (ws.projects.items) |p| {
+        try selectors.append(gpa, try planner.qualifyTaskName(gpa, p.path, "resolveDeps"));
+    }
+    var sum = try plan.execute(selectors.items, .{ .max_jobs = cfg.jobs }, null);
+    defer sum.deinit();
+    if (!sum.success) {
+        try printFailures(&sum, stderr);
+        return 1;
+    }
+
+    var matches: usize = 0;
+    for (ws.projects.items, 0..) |proj, idx| {
+        const st = &plan.project_states[idx];
+        const buckets = [_]struct { name: []const u8, res: ?*const resolver_mod.ResolveResult }{
+            .{ .name = "mainCompileClasspath", .res = if (st.main_compile_deps) |*r| r else null },
+            .{ .name = "mainRuntimeClasspath", .res = if (st.main_runtime_deps) |*r| r else null },
+            .{ .name = "testCompileClasspath", .res = if (st.test_compile_deps) |*r| r else null },
+            .{ .name = "testRuntimeClasspath", .res = if (st.test_runtime_deps) |*r| r else null },
+        };
+        for (buckets) |b| {
+            const res = b.res orelse continue;
+            for (res.artifacts) |art| {
+                const ga = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ art.coord.group, art.coord.artifact });
+                defer gpa.free(ga);
+                if (!eldrag.deps.coords.containsIgnoreCase(ga, query)) continue;
+                matches += 1;
+                try stdout.print("{s}:{s} ({s} / {s})\n", .{ ga, art.coord.version, proj.path, b.name });
+                for (res.conflicts) |c| {
+                    if (std.mem.eql(u8, c.group_artifact, ga)) {
+                        try stdout.print("  conflict ({s}): ", .{c.strategy.label()});
+                        for (c.requested_versions, 0..) |rv, ri| {
+                            if (ri > 0) try stdout.writeAll(", ");
+                            try stdout.writeAll(rv);
+                        }
+                        try stdout.print(" -> {s}\n", .{c.selected_version});
+                    }
+                }
+                for (proj.dependencies.items) |d| {
+                    if (d.target == .external and std.mem.eql(u8, d.target.external.group, art.coord.group) and std.mem.eql(u8, d.target.external.artifact, art.coord.artifact)) {
+                        try stdout.print("  direct request [{s}]: {s}\n", .{ d.scope.label(), d.target.external.version });
+                    }
+                }
+            }
+        }
+    }
+    if (matches == 0) try stdout.print("No dependencies matching '{s}' found.\n", .{query});
+    return 0;
+}
+
 fn handleDepsCommand(
     gpa: Allocator,
     ws: *const model.WorkspaceConfig,
@@ -1100,6 +1700,8 @@ fn handleDepsCommand(
             switch (d.target) {
                 .project => |pp| try stdout.print("  [{s}] project({s})\n", .{ d.scope.label(), pp }),
                 .external => |ex| try stdout.print("  [{s}] {s}:{s}:{s}\n", .{ d.scope.label(), ex.group, ex.artifact, ex.version }),
+                .local_file => |lf| try stdout.print("  [{s}] files({s})\n", .{ d.scope.label(), lf }),
+                .local_file_tree => |ft| try stdout.print("  [{s}] fileTree({s})\n", .{ d.scope.label(), ft.dir }),
             }
         }
         if (st.main_compile_deps) |*mc| {
@@ -1275,15 +1877,25 @@ const AndroidPlan = union(enum) {
 /// Logins for the repositories that declare `credentials {}`. A value that cannot be read is named, never shown.
 fn repositoryAuth(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, ws: *const model.WorkspaceConfig, w: *Io.Writer) ![]const eldrag.deps.resolver.RepoAuth {
     const signing = eldrag.android.signing;
+    const maven_settings = eldrag.deps.maven_settings;
+    const m2_servers = try maven_settings.loadUserSettings(a, io, env);
     var out: std.ArrayList(eldrag.deps.resolver.RepoAuth) = .empty;
     for (ws.projects.items) |*proj| {
         const all = try std.mem.concat(a, model.RepoSpec, &.{ proj.repositories.items, proj.publish.repositories.items });
         next: for (all) |repo| {
-            const c = repo.credentials orelse continue;
             for (out.items) |have| {
                 if (std.mem.eql(u8, have.url, repo.url)) continue :next;
             }
-            const ctx: signing.Context = .{ .io = io, .env = env, .root_dir = ws.root_dir, .module_dir = proj.dir };
+            const c = repo.credentials orelse {
+                if (maven_settings.matchServer(m2_servers, repo.name, repo.url)) |sc| {
+                    const plain = try std.fmt.allocPrint(a, "{s}:{s}", .{ sc.username, sc.password });
+                    const encoder = std.base64.standard.Encoder;
+                    const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(plain.len)), plain);
+                    try out.append(a, .{ .url = repo.url, .header = .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Basic {s}", .{encoded}) } });
+                }
+                continue;
+            };
+            const ctx: signing.Context = .{ .io = io, .env = env, .cli_props = &ws.cli_properties, .root_dir = ws.root_dir, .module_dir = proj.dir };
             if (c.header_name) |name| {
                 if (try signing.value(a, ctx, c.header_value)) |v| {
                     try out.append(a, .{ .url = repo.url, .header = .{ .name = name, .value = v } });
@@ -1320,7 +1932,7 @@ fn remoteCache(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, ws: *
         }
     }
     const signing = eldrag.android.signing;
-    const ctx: signing.Context = .{ .io = io, .env = env, .root_dir = ws.root_dir, .module_dir = ws.root_dir };
+    const ctx: signing.Context = .{ .io = io, .env = env, .cli_props = &ws.cli_properties, .root_dir = ws.root_dir, .module_dir = ws.root_dir };
     const login: ?model.RepoCredentials = if (own) |d| d.credentials else null;
     const user = if (login) |c| try signing.value(a, ctx, c.username) else if (env) |e| e.get("ELDRAG_REMOTE_CACHE_USERNAME") else null;
     const password = if (login) |c| try signing.value(a, ctx, c.password) else if (env) |e| e.get("ELDRAG_REMOTE_CACHE_PASSWORD") else null;
@@ -1461,6 +2073,68 @@ fn resolveLocalM2Dir(gpa: Allocator, env_map: *const std.process.Environ.Map) !?
     return null;
 }
 
+const AndroidLibTask = struct {
+    proj_idx: usize,
+    build_type: []const u8,
+    flavors: []const []const u8,
+    publish_remote: bool = false,
+    publish_local: bool = false,
+};
+
+fn pickAndroidLibraryTask(
+    gpa: Allocator,
+    ws: *const model.WorkspaceConfig,
+    selectors: []const []const u8,
+    release_flag: bool,
+) !?AndroidLibTask {
+    const standalone = gradle_bridge.canBuildNativelyAndroidLibrary(ws);
+    if (!standalone) {
+        // In a multi-module Android app workspace, only intercept explicit `:lib:publish*` / `:lib:assemble*` targeting an android_lib.
+        if (selectors.len != 1) return null;
+        const sel = selectors[0];
+        if (!std.mem.startsWith(u8, sel, ":")) return null;
+        const colon = std.mem.lastIndexOfScalar(u8, sel, ':') orelse return null;
+        if (colon == 0) return null;
+        const proj_path = sel[0..colon];
+        const task_name = sel[colon + 1 ..];
+        const idx = ws.findProjectIndex(proj_path) orelse return null;
+        const proj = &ws.projects.items[idx];
+        if (!proj.hasPlugin(.android_lib)) return null;
+        const pub_local = std.mem.eql(u8, task_name, "publishToMavenLocal");
+        const pub_remote = std.mem.eql(u8, task_name, "publish");
+        const is_asm = std.mem.startsWith(u8, task_name, "assemble");
+        if (!pub_local and !pub_remote and !is_asm) return null;
+        const bt: []const u8 = if (std.mem.indexOf(u8, task_name, "Debug") != null) "debug" else if (std.mem.indexOf(u8, task_name, "Release") != null) "release" else if (release_flag or pub_local or pub_remote) "release" else "debug";
+        return .{ .proj_idx = idx, .build_type = bt, .flavors = try gpa.alloc([]const u8, 0), .publish_remote = pub_remote, .publish_local = pub_local };
+    }
+    var lib_idx: ?usize = null;
+    for (ws.projects.items, 0..) |p, idx| {
+        if (p.hasPlugin(.android_lib)) {
+            lib_idx = idx;
+            break;
+        }
+    }
+    const idx = lib_idx orelse return null;
+    var pub_remote = false;
+    var pub_local = false;
+    var bt: []const u8 = if (release_flag) "release" else "debug";
+    for (selectors) |sel| {
+        const tn = sel[if (std.mem.lastIndexOfScalar(u8, sel, ':')) |c| c + 1 else 0..];
+        if (std.mem.eql(u8, tn, "publish")) {
+            pub_remote = true;
+            bt = "release";
+        } else if (std.mem.eql(u8, tn, "publishToMavenLocal")) {
+            pub_local = true;
+            bt = "release";
+        } else if (std.mem.indexOf(u8, tn, "Release") != null) {
+            bt = "release";
+        } else if (std.mem.indexOf(u8, tn, "Debug") != null) {
+            bt = "debug";
+        }
+    }
+    return .{ .proj_idx = idx, .build_type = bt, .flavors = try gpa.alloc([]const u8, 0), .publish_remote = pub_remote, .publish_local = pub_local };
+}
+
 fn writeHelp(w: *Io.Writer) !void {
     try w.writeAll(
         \\Eldrag — Native Zig Gradle-Compatible Build Orchestrator
@@ -1476,22 +2150,36 @@ fn writeHelp(w: *Io.Writer) !void {
         \\  run [project] [-- ...] Run application mainClass for project
         \\  tasks                  List all discovered projects and tasks
         \\  deps [project]         Resolve and display dependency graph & conflicts
+        \\  dependencyInsight <q>  Explain why a dependency version was selected
+        \\  init [--type <t>]      Scaffold a new project (java-application, java-library,
+        \\                         kotlin-application, android-app)
+        \\  wrapper                Generate eldragw wrapper script and properties
         \\  inspect [--json|--graph|--compat]
         \\                         Inspect workspace IR, task DAG, or Gradle compatibility
         \\  cache <stats|list|gc|verify|clean>
         \\                         Manage bounded content-addressable artifact cache
+        \\  bsp                    Run Build Server Protocol (BSP 2.1) server over stdio
+        \\  bsp-init               Generate .bsp/eldrag.json for IDE auto-discovery
         \\  version                Show version information
         \\  help                   Show this help message
         \\
         \\OPTIONS:
         \\  -p, --project-dir <dir>        Project root directory (default: .)
+        \\  -P <key=val>                   Set Gradle project property (repeatable; also -Pkey=val)
         \\  -j, --jobs <N>                 Max parallel task workers (default: CPU count)
         \\  -g, --eldrag-home <dir>        Eldrag user directory (default: ~/.eldrag, or $ELDRAG_HOME)
         \\      --cache-dir <dir>          Dependency cache directory (default: <eldrag-home>/cache)
         \\      --cache-max-bytes <size>   Max cache size (e.g. 512M, 2G)
         \\      --no-cache                 Disable build cache reads
         \\      --rerun-tasks              Force re-execution of all selected tasks
+        \\  -x, --exclude-task <task>      Exclude task from execution graph (repeatable)
+        \\  -m, --dry-run                  Print selected tasks without running them
+        \\      --refresh-dependencies     Bypass lockfiles and re-resolve dependencies
+        \\      --write-locks              Force rewriting resolved dependency lockfiles
+        \\  -I, --init-script <path>       Load Gradle init script (repeatable)
+        \\      --type <template>          Project template for `eldrag init`
         \\      --offline                  Disable remote repository HTTP requests
+        \\  -t, --watch, --continuous      Rebuild automatically when workspace files change
         \\      --conflict-strategy <mode> Maven conflict resolution: highest (default) | nearest
         \\      --kotlinc <path>           Explicit kotlinc compiler executable path
         \\      --console <mode>           Progress display: auto (live on a terminal), plain or rich
@@ -1743,4 +2431,44 @@ test "resolveBuildConfigEnvSpec formats escaped Java String literals and numeric
     try testing.expectEqualStrings("42", s2.field.value_expr);
 
     try testing.expectError(error.MissingEnvVar, resolveBuildConfigEnvSpec(gpa, &env_map, "String:X=MISSING_VAR"));
+}
+
+test "parseCliArgs parses Wave 5 flags and subcommands" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var cfg = try parseCliArgs(gpa, &.{ "eldrag", "-x", "test", "-m", "--refresh-dependencies", "--write-locks", "-I", "init.gradle", "build" });
+    defer cfg.deinit(gpa);
+    try testing.expectEqual(Command.build, cfg.command);
+    try testing.expect(cfg.dry_run);
+    try testing.expect(cfg.refresh_dependencies);
+    try testing.expect(cfg.write_locks);
+    try testing.expectEqual(@as(usize, 1), cfg.exclude_tasks.items.len);
+    try testing.expectEqualStrings("test", cfg.exclude_tasks.items[0]);
+    try testing.expectEqual(@as(usize, 1), cfg.init_scripts.items.len);
+
+    var init_cfg = try parseCliArgs(gpa, &.{ "eldrag", "init", "--type", "android-app" });
+    defer init_cfg.deinit(gpa);
+    try testing.expectEqual(Command.init, init_cfg.command);
+    try testing.expectEqualStrings("android-app", init_cfg.init_type);
+}
+
+test "findWorkspaceRootUpward locates root from nested subproject dir" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const settings_p = try fs_util.path.join(gpa, &.{ root, "settings.gradle.kts" });
+    defer gpa.free(settings_p);
+    try fs_util.writeFileAtomic(gpa, io, settings_p, "rootProject.name = \"multi\"\ninclude(\":app\")\n");
+    const sub_dir = try fs_util.path.join(gpa, &.{ root, "app/src/main" });
+    defer gpa.free(sub_dir);
+    try fs_util.createDirPath(io, sub_dir);
+
+    const found = (try findWorkspaceRootUpward(gpa, io, sub_dir)).?;
+    defer gpa.free(found);
+    try testing.expectEqualStrings(root, found);
 }
