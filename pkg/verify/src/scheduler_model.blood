@@ -1,0 +1,230 @@
+namespace eldrag_verify.scheduler_model
+
+/// Task lifecycle state matching `NodeState` in `src/engine/scheduler.zig`.
+@derive(Copy, Eq, Hash)
+pub enum TaskState {
+    Pending
+    Running
+    DoneOk
+    DoneFail
+    Skipped
+}
+
+/// Scheduler transitions on the 5-task DAG:
+/// `0 -> 1`, `0 -> 2`, `1 -> 3`, `2 -> 3`, and independent task `4`.
+@derive(Copy, Eq, Hash)
+pub enum SchedAction {
+    Start(u64)
+    FinishOk(u64)
+    FinishFail(u64)
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SchedState {
+    pub t0: TaskState
+    pub t1: TaskState
+    pub t2: TaskState
+    pub t3: TaskState
+    pub t4: TaskState
+    pub in_flight: u64
+    pub stop_scheduling: bool
+    pub keep_going: bool
+}
+
+@derive(Copy, Eq)
+pub struct SchedModel {
+    pub keep_going: bool
+}
+
+pub fn initial_state(keep_going: bool) -> SchedState {
+    SchedState {
+        t0: .Pending,
+        t1: .Pending,
+        t2: .Pending,
+        t3: .Pending,
+        t4: .Pending,
+        in_flight: 0,
+        stop_scheduling: false,
+        keep_going: keep_going,
+    }
+}
+
+pub fn get_task(s: SchedState, id: u64) -> TaskState {
+    if id == 0 { return s.t0 }
+    if id == 1 { return s.t1 }
+    if id == 2 { return s.t2 }
+    if id == 3 { return s.t3 }
+    s.t4
+}
+
+pub fn set_task(s: SchedState, id: u64, st: TaskState) -> SchedState {
+    if id == 0 { return SchedState { t0: st, ..s } }
+    if id == 1 { return SchedState { t1: st, ..s } }
+    if id == 2 { return SchedState { t2: st, ..s } }
+    if id == 3 { return SchedState { t3: st, ..s } }
+    SchedState { t4: st, ..s }
+}
+
+/// Predecessors for the 5-task diamond + independent node graph.
+pub fn preds_ok(s: SchedState, id: u64) -> bool {
+    if id == 0 || id == 4 { return true }
+    if id == 1 || id == 2 { return s.t0 == .DoneOk }
+    s.t1 == .DoneOk && s.t2 == .DoneOk
+}
+
+pub fn is_transitive_dep(failed_id: u64, target_id: u64) -> bool {
+    if failed_id == 0 {
+        return target_id == 1 || target_id == 2 || target_id == 3
+    }
+    if failed_id == 1 || failed_id == 2 {
+        return target_id == 3
+    }
+    false
+}
+
+priv fn skip_if_pending(s: SchedState, id: u64) -> SchedState {
+    if get_task(s, id) == .Pending {
+        return set_task(s, id, .Skipped)
+    }
+    s
+}
+
+priv fn skip_all_pending(s: SchedState) -> SchedState {
+    let cur = s
+    for i in 0..5 {
+        cur = skip_if_pending(cur, i)
+    }
+    cur
+}
+
+priv fn skip_transitive_dependents(s: SchedState, failed_id: u64) -> SchedState {
+    let cur = s
+    for i in 0..5 {
+        if is_transitive_dep(failed_id, i) {
+            cur = skip_if_pending(cur, i)
+        }
+    }
+    cur
+}
+
+pub fn step_state(s: SchedState, a: SchedAction) -> Option<SchedState> {
+    match a {
+        .Start(id) => {
+            if id >= 5 || s.stop_scheduling { return .None }
+            if get_task(s, id) != .Pending || !preds_ok(s, id) { return .None }
+            let next = set_task(s, id, .Running)
+            .Some(SchedState { in_flight: next.in_flight + 1, ..next })
+        }
+        .FinishOk(id) => {
+            if id >= 5 || get_task(s, id) != .Running { return .None }
+            let next = set_task(s, id, .DoneOk)
+            .Some(SchedState { in_flight: next.in_flight - 1, ..next })
+        }
+        .FinishFail(id) => {
+            if id >= 5 || get_task(s, id) != .Running { return .None }
+            let next = set_task(s, id, .DoneFail)
+            let dec = SchedState { in_flight: next.in_flight - 1, ..next }
+            if dec.keep_going {
+                .Some(skip_transitive_dependents(dec, id))
+            } else {
+                let stopped = SchedState { stop_scheduling: true, ..dec }
+                .Some(skip_all_pending(stopped))
+            }
+        }
+    }
+}
+
+priv fn count_state(s: SchedState, target: TaskState) -> u64 {
+    let n: u64 = 0
+    for i in 0..5 {
+        if get_task(s, i) == target {
+            n += 1
+        }
+    }
+    n
+}
+
+impl verify.Model<SchedState, SchedAction> for SchedModel {
+    fn init(m: Self, mut out: Vec<SchedState>) {
+        out.push(initial_state(m.keep_going))
+    }
+
+    fn actions(_m: Self, s: SchedState, mut out: Vec<SchedAction>) {
+        for i in 0..5 {
+            let st = get_task(s, i)
+            if st == .Pending && !s.stop_scheduling && preds_ok(s, i) {
+                out.push(.Start(i))
+            } else if st == .Running {
+                out.push(.FinishOk(i))
+                out.push(.FinishFail(i))
+            }
+        }
+    }
+
+    fn step(_m: Self, s: SchedState, a: SchedAction) -> Option<SchedState> {
+        step_state(s, a)
+    }
+
+    fn check(_m: Self, s: SchedState, mut broken: Vec<verify.FailureId>) {
+        let pending = count_state(s, .Pending)
+        let running = count_state(s, .Running)
+        let done_ok = count_state(s, .DoneOk)
+        let done_fail = count_state(s, .DoneFail)
+        let skipped = count_state(s, .Skipped)
+
+        // Accounting invariant: total tasks conserved and in_flight matches Running count.
+        if pending + running + done_ok + done_fail + skipped != 5 || running != s.in_flight {
+            broken.push(verify.FailureId.invariant("scheduler", .Custom("accounting")))
+        }
+
+        // Dependency ordering invariant: no started/finished task had unsatisfied predecessors.
+        for i in 0..5 {
+            let st = get_task(s, i)
+            if (st == .Running || st == .DoneOk || st == .DoneFail) && !preds_ok(s, i) {
+                broken.push(verify.FailureId.invariant("scheduler", .Custom("dep_order")))
+            }
+        }
+
+        // Failure propagation invariant.
+        if !s.keep_going && s.stop_scheduling && pending != 0 {
+            broken.push(verify.FailureId.invariant("scheduler", .Custom("fail_fast_pending")))
+        }
+        if s.keep_going {
+            for f in 0..5 {
+                if get_task(s, f) == .DoneFail {
+                    for d in 0..5 {
+                        if is_transitive_dep(f, d) {
+                            let dst = get_task(s, d)
+                            if dst != .Skipped {
+                                broken.push(verify.FailureId.invariant("scheduler", .Custom("continue_dep_not_skipped")))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deadlock freedom invariant: if no action is runnable, no task remains Pending or Running.
+        let any_runnable = false
+        if !s.stop_scheduling {
+            for i in 0..5 {
+                if get_task(s, i) == .Pending && preds_ok(s, i) {
+                    any_runnable = true
+                }
+            }
+        }
+        if running == 0 && !any_runnable && pending != 0 {
+            broken.push(verify.FailureId.invariant("scheduler", .Custom("deadlock_pending")))
+        }
+    }
+}
+
+impl verify.Named<SchedAction> for SchedModel {
+    fn action_name(_m: Self, a: SchedAction) -> str {
+        match a {
+            .Start(id) => "Start($id)",
+            .FinishOk(id) => "FinishOk($id)",
+            .FinishFail(id) => "FinishFail($id)",
+        }
+    }
+}

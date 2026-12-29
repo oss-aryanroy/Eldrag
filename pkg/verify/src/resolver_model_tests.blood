@@ -1,0 +1,160 @@
+namespace eldrag_verify.resolver_model
+
+priv fn draw_version(mut t: std.Tape) -> Version {
+    Version {
+        major: t.uint_span(0, 3),
+        minor: t.uint_span(0, 3),
+        patch: t.uint_span(0, 3),
+        qual_rank: t.uint_span(0, 4),
+    }
+}
+
+test "resolver version comparator is a strict weak ordering" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 300, name: "cmp_version_order" }) { mut t =>
+        let a = draw_version(mut t)
+        let b = draw_version(mut t)
+        let c = draw_version(mut t)
+        let refl = cmp_version(a, a) == 0
+        let anti = cmp_version(a, b) == -cmp_version(b, a)
+        let trans = true
+        if cmp_version(a, b) <= 0 && cmp_version(b, c) <= 0 {
+            trans = cmp_version(a, c) <= 0
+        }
+        refl && anti && trans
+    }
+}
+
+test "resolver highest strategy is optimal and permutation invariant" {
+    verify.property(verify.TrialOptions { seed: 404, trials: 300, name: "resolver_highest" }) { mut t =>
+        let n = t.uint_span(1, 6)
+        let cands: Vec<Candidate> = []
+        for i in 0..n {
+            cands.push(Candidate {
+                version: draw_version(mut t),
+                depth: t.uint_span(0, 4),
+                order_idx: i,
+                rejected: t.pick(4) == 0,
+            })
+        }
+        let rev: Vec<Candidate> = []
+        let k = cands.len()
+        loop (j: u64 = k) {
+            if j == 0 { break }
+            rev.push(cands[j - 1])
+            continue(j - 1)
+        }
+        let r1 = resolve_conflict(cands, .Highest, .None, false)
+        let r2 = resolve_conflict(rev, .Highest, .None, false)
+        if r1 != r2 { return false }
+        match r1 {
+            .Selected(sel) => {
+                for c in cands {
+                    if !c.rejected && cmp_version(sel, c.version) < 0 { return false }
+                }
+                true
+            }
+            .NoCandidate => {
+                for c in cands {
+                    if !c.rejected { return false }
+                }
+                true
+            }
+            .VersionConflict => false,
+        }
+    }
+}
+
+test "resolver nearest strategy picks minimum depth and order_idx" {
+    verify.property(verify.TrialOptions { seed: 505, trials: 300, name: "resolver_nearest" }) { mut t =>
+        let n = t.uint_span(1, 6)
+        let cands: Vec<Candidate> = []
+        for i in 0..n {
+            cands.push(Candidate {
+                version: draw_version(mut t),
+                depth: t.uint_span(0, 4),
+                order_idx: i,
+                rejected: t.pick(4) == 0,
+            })
+        }
+        let res = resolve_conflict(cands, .Nearest, .None, false)
+        match res {
+            .Selected(sel) => {
+                let expected_idx: Option<u64> = .None
+                for i in 0..cands.len() {
+                    let c = cands[i]
+                    if c.rejected { continue }
+                    match expected_idx {
+                        .None => { expected_idx = .Some(i) }
+                        .Some(ei) => {
+                            let e = cands[ei]
+                            if c.depth < e.depth || (c.depth == e.depth && c.order_idx < e.order_idx) {
+                                expected_idx = .Some(i)
+                            }
+                        }
+                    }
+                }
+                match expected_idx {
+                    .Some(ei) => cmp_version(sel, cands[ei].version) == 0,
+                    .None => false,
+                }
+            }
+            .NoCandidate => {
+                for c in cands {
+                    if !c.rejected { return false }
+                }
+                true
+            }
+            .VersionConflict => false,
+        }
+    }
+}
+
+test "resolver force, reject, and fail_on_version_conflict safety" {
+    verify.property(verify.TrialOptions { seed: 606, trials: 300, name: "resolver_strategy_safety" }) { mut t =>
+        let n = t.uint_span(2, 5)
+        let cands: Vec<Candidate> = []
+        let distinct = false
+        let first_v: Option<Version> = .None
+        for i in 0..n {
+            let v = draw_version(mut t)
+            let rej = t.pick(3) == 0
+            cands.push(Candidate {
+                version: v,
+                depth: t.uint_span(0, 3),
+                order_idx: i,
+                rejected: rej,
+            })
+            if !rej {
+                match first_v {
+                    .None => { first_v = .Some(v) }
+                    .Some(fv) => { if cmp_version(v, fv) != 0 { distinct = true } }
+                }
+            }
+        }
+        // Fail on conflict when unforced and >= 2 distinct non-rejected versions exist.
+        let r_conflict = resolve_conflict(cands, .Highest, .None, true)
+        if distinct && r_conflict != .VersionConflict { return false }
+        if !distinct && r_conflict == .VersionConflict { return false }
+
+        // Force always overrides both conflict failure and reject rules.
+        let forced_v = draw_version(mut t)
+        let r_forced = resolve_conflict(cands, .Highest, .Some(forced_v), true)
+        if r_forced != .Selected(forced_v) { return false }
+
+        // Without force, a version whose only occurrences are rejected is never selected.
+        let r_unforced = resolve_conflict(cands, .Highest, .None, false)
+        match r_unforced {
+            .Selected(sel) => {
+                let allowed = false
+                for c in cands {
+                    if !c.rejected && cmp_version(c.version, sel) == 0 {
+                        allowed = true
+                    }
+                }
+                allowed
+            }
+            .NoCandidate => true,
+            .VersionConflict => false,
+        }
+    }
+}

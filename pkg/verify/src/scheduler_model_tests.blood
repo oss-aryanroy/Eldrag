@@ -1,0 +1,54 @@
+namespace eldrag_verify.scheduler_model
+
+test "scheduler model exhaustive check fail-fast mode" {
+    let m = SchedModel { keep_going: false }
+    let sp = verify.spec(m)
+    let _space = sp.explore(verify.ExploreOptions {
+        name: "scheduler_fail_fast",
+        max_states: .Some(50_000),
+        max_depth: .None,
+        deadlock: false,
+    })
+}
+
+test "scheduler model exhaustive check continue mode" {
+    let m = SchedModel { keep_going: true }
+    let sp = verify.spec(m)
+    let _space = sp.explore(verify.ExploreOptions {
+        name: "scheduler_continue",
+        max_states: .Some(50_000),
+        max_depth: .None,
+        deadlock: false,
+    })
+}
+
+test "scheduler monotonic finality property" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 250, name: "sched_finality" }) { mut t =>
+        let kg = t.pick(2) == 1
+        let s = initial_state(kg)
+        let ok = true
+        for _step in 0..16 {
+            let id = t.pick(5)
+            let kind = t.pick(3)
+            let act: SchedAction = if kind == 0 {
+                .Start(id)
+            } else if kind == 1 {
+                .FinishOk(id)
+            } else {
+                .FinishFail(id)
+            }
+            if step_state(s, act) is .Some(next) {
+                // Final states never transition back to Pending, Running, or another final state.
+                for i in 0..5 {
+                    let prev_t = get_task(s, i)
+                    let next_t = get_task(next, i)
+                    if (prev_t == .DoneOk || prev_t == .DoneFail || prev_t == .Skipped) && prev_t != next_t {
+                        ok = false
+                    }
+                }
+                s = next
+            }
+        }
+        ok
+    }
+}

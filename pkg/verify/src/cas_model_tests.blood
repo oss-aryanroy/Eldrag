@@ -1,0 +1,91 @@
+namespace eldrag_verify.cas_model
+
+test "cas model pin safety, LRU order, size bound, and dangling action cleanup" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 300, name: "cas_evict_invariants" }) { mut t =>
+        let s = initial_state(0)
+        let total: u64 = 0
+        for i in 0..4 {
+            let present = t.pick(2) == 1
+            if present {
+                let sz = t.uint_span(1, 50)
+                let last_acc = t.uint_span(0, 10)
+                let hits = t.uint_span(1, 5)
+                let pinned = t.pick(2) == 1
+                s = set_blob(s, i, BlobSlot {
+                    live: true,
+                    size: sz,
+                    last_access: last_acc,
+                    hits: hits,
+                    pinned: pinned,
+                })
+                total += sz
+            }
+        }
+        let d0a = t.pick(4)
+        let d0b = t.pick(4)
+        if get_blob(s, d0a).live && get_blob(s, d0b).live {
+            s = set_action(s, 0, ActionSlot { live: true, dep_a: d0a, dep_b: d0b })
+        }
+        let d1a = t.pick(4)
+        let d1b = t.pick(4)
+        if get_blob(s, d1a).live && get_blob(s, d1b).live {
+            s = set_action(s, 1, ActionSlot { live: true, dep_a: d1a, dep_b: d1b })
+        }
+        let lim = t.uint_span(0, 120)
+        s = CasState { total_bytes: total, limit: lim, ..s }
+        let after = evict_to_limit(s, lim)
+
+        let ok = true
+        // 1. Byte conservation.
+        if after.total_bytes != sum_live_sizes(after) { ok = false }
+        // 2. Pin safety: every pinned blob survives.
+        for i in 0..4 {
+            let before_b = get_blob(s, i)
+            let after_b = get_blob(after, i)
+            if before_b.live && before_b.pinned && !after_b.live { ok = false }
+        }
+        // 3. Size bound: either within limit or no unpinned live blobs remain.
+        if after.total_bytes > lim && count_unpinned_live(after) > 0 { ok = false }
+        // 4. LRU order: every evicted unpinned blob is strictly older than every surviving unpinned blob.
+        for ev in 0..4 {
+            let eb_before = get_blob(s, ev)
+            let eb_after = get_blob(after, ev)
+            if eb_before.live && !eb_before.pinned && !eb_after.live {
+                for sv in 0..4 {
+                    let sb_after = get_blob(after, sv)
+                    if sb_after.live && !sb_after.pinned {
+                        if !is_older_candidate(eb_before, ev, sb_after, sv) {
+                            ok = false
+                        }
+                    }
+                }
+            }
+        }
+        // 5. No dangling actions.
+        for idx in 0..2 {
+            let act = get_action(after, idx)
+            if act.live && (!get_blob(after, act.dep_a).live || !get_blob(after, act.dep_b).live) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "cas model bounded state-space exploration" {
+    let m = CasModel { limit: 40 }
+    let sp = verify.spec(m)
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "cas_bounded",
+        max_states: .Some(8_000),
+        max_depth: .Some(6),
+        deadlock: false,
+    })
+    match found.verdict {
+        .Proved => assert true,
+        .Bounded => assert true,
+        .Sampled => assert false,
+        .Violated => found.verdict.assert_proved(),
+        .Unknown => found.verdict.assert_proved(),
+    }
+}

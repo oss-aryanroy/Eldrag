@@ -1,0 +1,301 @@
+namespace eldrag_verify.cas_model
+
+/// One slot in the modeled content-addressable store (`src/cache/cas.zig`).
+@derive(Copy, Eq, Hash)
+pub struct BlobSlot {
+    pub live: bool
+    pub size: u64
+    pub last_access: u64
+    pub hits: u64
+    pub pinned: bool
+}
+
+/// One action record referencing two blob slots.
+@derive(Copy, Eq, Hash)
+pub struct ActionSlot {
+    pub live: bool
+    pub dep_a: u64
+    pub dep_b: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CasState {
+    pub b0: BlobSlot
+    pub b1: BlobSlot
+    pub b2: BlobSlot
+    pub b3: BlobSlot
+    pub a0: ActionSlot
+    pub a1: ActionSlot
+    pub total_bytes: u64
+    pub limit: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CasAction {
+    PutBlob(u64)
+    AccessBlob(u64)
+    Pin(u64)
+    Unpin(u64)
+    PutAction(u64, u64, u64)
+    Evict
+}
+
+@derive(Copy, Eq)
+pub struct CasModel {
+    pub limit: u64
+}
+
+pub fn empty_blob() -> BlobSlot {
+    BlobSlot { live: false, size: 0, last_access: 0, hits: 0, pinned: false }
+}
+
+pub fn empty_action() -> ActionSlot {
+    ActionSlot { live: false, dep_a: 0, dep_b: 0 }
+}
+
+pub fn initial_state(limit: u64) -> CasState {
+    CasState {
+        b0: empty_blob(),
+        b1: empty_blob(),
+        b2: empty_blob(),
+        b3: empty_blob(),
+        a0: empty_action(),
+        a1: empty_action(),
+        total_bytes: 0,
+        limit: limit,
+    }
+}
+
+pub fn get_blob(s: CasState, id: u64) -> BlobSlot {
+    if id == 0 { return s.b0 }
+    if id == 1 { return s.b1 }
+    if id == 2 { return s.b2 }
+    s.b3
+}
+
+pub fn set_blob(s: CasState, id: u64, b: BlobSlot) -> CasState {
+    if id == 0 { return CasState { b0: b, ..s } }
+    if id == 1 { return CasState { b1: b, ..s } }
+    if id == 2 { return CasState { b2: b, ..s } }
+    CasState { b3: b, ..s }
+}
+
+pub fn get_action(s: CasState, idx: u64) -> ActionSlot {
+    if idx == 0 { return s.a0 }
+    s.a1
+}
+
+pub fn set_action(s: CasState, idx: u64, act: ActionSlot) -> CasState {
+    if idx == 0 { return CasState { a0: act, ..s } }
+    CasState { a1: act, ..s }
+}
+
+pub fn blob_size_for(id: u64) -> u64 {
+    (id + 1) * 10
+}
+
+pub fn sum_live_sizes(s: CasState) -> u64 {
+    let total: u64 = 0
+    for i in 0..4 {
+        let b = get_blob(s, i)
+        if b.live {
+            total += b.size
+        }
+    }
+    total
+}
+
+/// Rank-compresses `last_access` across live blobs so LRU order is exact and finite.
+priv fn touch_rank(s: CasState, touched_id: u64) -> CasState {
+    let old = get_blob(s, touched_id)
+    let old_rank = old.last_access
+    let max_rank: u64 = 0
+    let cur = s
+    for i in 0..4 {
+        if i != touched_id {
+            let b = get_blob(cur, i)
+            if b.live {
+                let nr = if b.last_access > old_rank { b.last_access - 1 } else { b.last_access }
+                if nr > max_rank { max_rank = nr }
+                cur = set_blob(cur, i, BlobSlot { last_access: nr, ..b })
+            }
+        }
+    }
+    let updated = get_blob(cur, touched_id)
+    let next_rank = if old.live { max_rank + 1 } else { max_live_access_plus_one(cur, touched_id) }
+    set_blob(cur, touched_id, BlobSlot { last_access: next_rank, ..updated })
+}
+
+priv fn max_live_access_plus_one(s: CasState, skip_id: u64) -> u64 {
+    let m: u64 = 0
+    for i in 0..4 {
+        if i != skip_id {
+            let b = get_blob(s, i)
+            if b.live && b.last_access + 1 > m {
+                m = b.last_access + 1
+            }
+        }
+    }
+    m
+}
+
+/// Strict LRU comparison matching `evictLocked`: `(last_access, hits, id)`.
+pub fn is_older_candidate(a: BlobSlot, a_id: u64, b: BlobSlot, b_id: u64) -> bool {
+    if a.last_access != b.last_access { return a.last_access < b.last_access }
+    if a.hits != b.hits { return a.hits < b.hits }
+    a_id < b_id
+}
+
+priv fn prune_actions_referencing(s: CasState, evicted_id: u64) -> CasState {
+    let cur = s
+    for idx in 0..2 {
+        let act = get_action(cur, idx)
+        if act.live && (act.dep_a == evicted_id || act.dep_b == evicted_id) {
+            cur = set_action(cur, idx, empty_action())
+        }
+    }
+    cur
+}
+
+priv fn pick_evict_candidate(s: CasState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..4 {
+        let b = get_blob(s, i)
+        if b.live && !b.pinned {
+            match best {
+                .None => { best = .Some(i) }
+                .Some(prev_id) => {
+                    if is_older_candidate(b, i, get_blob(s, prev_id), prev_id) {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn evict_to_limit(s: CasState, target_bytes: u64) -> CasState {
+    loop (cur: CasState = s) {
+        if cur.total_bytes <= target_bytes {
+            break cur
+        }
+        let .Some(victim_id) = pick_evict_candidate(cur) else {
+            break cur
+        }
+        let victim = get_blob(cur, victim_id)
+        let next = set_blob(cur, victim_id, empty_blob())
+        let pruned = prune_actions_referencing(next, victim_id)
+        continue(CasState { total_bytes: pruned.total_bytes - victim.size, ..pruned })
+    }
+}
+
+pub fn step_state(s: CasState, a: CasAction) -> Option<CasState> {
+    match a {
+        .PutBlob(id) => {
+            if id >= 4 { return .None }
+            let b = get_blob(s, id)
+            if b.live { return .None }
+            let sz = blob_size_for(id)
+            let next = set_blob(s, id, BlobSlot {
+                live: true,
+                size: sz,
+                last_access: max_live_access_plus_one(s, id),
+                hits: 1,
+                pinned: false,
+            })
+            .Some(CasState { total_bytes: next.total_bytes + sz, ..next })
+        }
+        .AccessBlob(id) => {
+            if id >= 4 { return .None }
+            let b = get_blob(s, id)
+            if !b.live { return .None }
+            let bumped = set_blob(s, id, BlobSlot { hits: if b.hits < 2 { b.hits + 1 } else { 2 }, ..b })
+            .Some(touch_rank(bumped, id))
+        }
+        .Pin(id) => {
+            if id >= 4 { return .None }
+            let b = get_blob(s, id)
+            if !b.live || b.pinned { return .None }
+            .Some(set_blob(s, id, BlobSlot { pinned: true, ..b }))
+        }
+        .Unpin(id) => {
+            if id >= 4 { return .None }
+            let b = get_blob(s, id)
+            if !b.live || !b.pinned { return .None }
+            .Some(set_blob(s, id, BlobSlot { pinned: false, ..b }))
+        }
+        .PutAction(slot, dep_a, dep_b) => {
+            if slot >= 2 || dep_a >= 4 || dep_b >= 4 { return .None }
+            if !get_blob(s, dep_a).live || !get_blob(s, dep_b).live { return .None }
+            .Some(set_action(s, slot, ActionSlot { live: true, dep_a: dep_a, dep_b: dep_b }))
+        }
+        .Evict => {
+            if s.total_bytes <= s.limit { return .None }
+            let .Some(_v) = pick_evict_candidate(s) else { return .None }
+            .Some(evict_to_limit(s, s.limit))
+        }
+    }
+}
+
+pub fn count_unpinned_live(s: CasState) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 {
+        let b = get_blob(s, i)
+        if b.live && !b.pinned { n += 1 }
+    }
+    n
+}
+
+impl verify.Model<CasState, CasAction> for CasModel {
+    fn init(m: Self, mut out: Vec<CasState>) {
+        out.push(initial_state(m.limit))
+    }
+
+    fn actions(_m: Self, s: CasState, mut out: Vec<CasAction>) {
+        for i in 0..4 {
+            let b = get_blob(s, i)
+            if !b.live {
+                out.push(.PutBlob(i))
+            } else {
+                out.push(.AccessBlob(i))
+                if !b.pinned { out.push(.Pin(i)) } else { out.push(.Unpin(i)) }
+            }
+        }
+        for slot in 0..2 {
+            let act = get_action(s, slot)
+            if !act.live {
+                for a in 0..4 {
+                    if get_blob(s, a).live {
+                        for b in 0..4 {
+                            if get_blob(s, b).live {
+                                out.push(.PutAction(slot, a, b))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if s.total_bytes > s.limit && count_unpinned_live(s) > 0 {
+            out.push(.Evict)
+        }
+    }
+
+    fn step(_m: Self, s: CasState, a: CasAction) -> Option<CasState> {
+        step_state(s, a)
+    }
+
+    fn check(_m: Self, s: CasState, mut broken: Vec<verify.FailureId>) {
+        // Byte conservation invariant.
+        if s.total_bytes != sum_live_sizes(s) {
+            broken.push(verify.FailureId.invariant("cas", .Custom("byte_conservation")))
+        }
+        // No dangling actions invariant.
+        for idx in 0..2 {
+            let act = get_action(s, idx)
+            if act.live && (!get_blob(s, act.dep_a).live || !get_blob(s, act.dep_b).live) {
+                broken.push(verify.FailureId.invariant("cas", .Custom("dangling_action")))
+            }
+        }
+    }
+}

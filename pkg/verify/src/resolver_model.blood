@@ -1,0 +1,93 @@
+namespace eldrag_verify.resolver_model
+
+/// Maven version tuple modeling `compareMavenVersion` in `src/deps/coords.zig`.
+/// `qual_rank`: 0 = alpha, 1 = beta, 2 = rc, 3 = snapshot, 4 = release.
+@derive(Copy, Eq, Hash)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub qual_rank: u64
+}
+
+@derive(Copy, Eq)
+pub struct Candidate {
+    pub version: Version
+    pub depth: u64
+    pub order_idx: u64
+    pub rejected: bool
+}
+
+@derive(Copy, Eq)
+pub enum Strategy {
+    Highest
+    Nearest
+}
+
+@derive(Copy, Eq)
+pub enum ResolveOutcome {
+    Selected(Version)
+    NoCandidate
+    VersionConflict
+}
+
+/// Returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`.
+pub fn cmp_version(a: Version, b: Version) -> i64 {
+    if a.major != b.major { return if a.major < b.major { -1 } else { 1 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1 } else { 1 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1 } else { 1 } }
+    if a.qual_rank != b.qual_rank { return if a.qual_rank < b.qual_rank { -1 } else { 1 } }
+    0
+}
+
+priv fn has_distinct_versions(cands: Vec<Candidate>) -> bool {
+    let first: Option<Version> = .None
+    for c in cands {
+        if !c.rejected {
+            match first {
+                .None => { first = .Some(c.version) }
+                .Some(fv) => {
+                    if cmp_version(c.version, fv) != 0 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Models `Resolver` conflict selection + `ResolutionStrategy` (`force`, `reject`, `fail_on_version_conflict`).
+pub fn resolve_conflict(
+    cands: Vec<Candidate>,
+    strategy: Strategy,
+    forced: Option<Version>,
+    fail_on_conflict: bool,
+) -> ResolveOutcome {
+    if forced is .Some(fv) {
+        return .Selected(fv)
+    }
+    if fail_on_conflict && has_distinct_versions(cands) {
+        return .VersionConflict
+    }
+    let best_idx: Option<u64> = .None
+    for i in 0..cands.len() {
+        let c = cands[i]
+        if c.rejected { continue }
+        match best_idx {
+            .None => { best_idx = .Some(i) }
+            .Some(bi) => {
+                let best = cands[bi]
+                let better = match strategy {
+                    .Highest => cmp_version(c.version, best.version) > 0,
+                    .Nearest => c.depth < best.depth || (c.depth == best.depth && c.order_idx < best.order_idx),
+                }
+                if better {
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    match best_idx {
+        .Some(bi) => .Selected(cands[bi].version),
+        .None => .NoCandidate,
+    }
+}
