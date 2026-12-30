@@ -17,10 +17,12 @@ This builds Eldrag (needs Zig `0.17.1`), installs it to `~/.eldrag/bin` and make
 ## Key Features
 
 - **Single Native Binary**: One standalone executable (`zig-out/bin/eldrag`), with **0 MiB idle memory**.
-- **Declarative Gradle Compatibility**: Parses multi-module `settings.gradle(.kts)`, `build.gradle(.kts)` (`plugins`, `subprojects`, `allprojects`, `repositories`, `dependencies`, `java`, `kotlin`, `application`, `tasks.test`), and native `eldrag.json`.
+- **Declarative Gradle Compatibility**: Parses multi-module `settings.gradle(.kts)`, `build.gradle(.kts)` (`plugins`, `subprojects`, `allprojects`, `repositories`, `ivy {}`, `content {}`/`mavenContent {}`, `flatDir`, `dependencies`, `configurations.all`/`configureEach { resolutionStrategy { ... } }`, `java`, `kotlin` (including Kotlin Multiplatform `commonMain`/`jvmMain`/`androidMain`), `application`, `tasks.test` (including JUnit 5 `includeTags`/`excludeTags` & JaCoCo), `apply from:`, `includeBuild`, declarative `tasks.register` for `Exec`/`Copy`/`Sync`/`Delete`/`Zip`/`Tar`/`Jar`/`ProcessResources`/`JavaExec`/`WriteProperties`, multi-catalog `gradle/*.versions.toml` with `[bundles]` and `settings.gradle(.kts)` `versionCatalogs {}`, `~/.gradle/init.d/*.gradle(.kts)` & `-I`/`--init-script`, `-P` and `ORG_GRADLE_PROJECT_*` properties, `def`/`val`/`ext` interpolation), and native `eldrag.json`, with CAS-cached Tier 2 Gradle model extraction for JVM builds that fall outside the declarative subset.
 - **Bounded, Deduplicated CAS**: SHA-256 content-addressable store with zero-copy hardlinked `.jar` views, active-build blob pinning, configurable LRU eviction (`--cache-max-bytes`), dangling action pruning, and integrity repair (`eldrag cache verify --repair`).
-- **Native Maven Dependency Resolver**: XML POM parsing, parent inheritance, `${...}` property interpolation, BOM imports, exclusions, `highest` / `nearest` conflict resolution, reachability pruning, `.sha256` sidecar verification, and lockfile caching.
-- **Parallel Task DAG Engine**: Cycle-checked task graph executed across a native `std.Thread` worker pool with failure propagation and `--continue`.
+- **Native Maven Dependency Resolver**: XML POM and Gradle `.module` parsing, parent inheritance, `${...}` property interpolation, BOM and `enforcedPlatform` imports, `strictly`/`reject`/dynamic versions (`+`, `latest.release`, `latest.integration`, Maven ranges), `-SNAPSHOT` metadata lookup, `resolutionStrategy` (`force`, `eachDependency`, `substitute`, `failOnVersionConflict`), `verification-metadata.xml` SHA-256 verification, Ivy repositories & `content {}` filtering, exclusions, `highest` / `nearest` conflict resolution, `~/.m2/settings.xml`, `~/.netrc` and HTTP proxy auth, reachability pruning, `.sha256` sidecar verification, and lockfile caching (`--refresh-dependencies`, `--write-locks`).
+- **Parallel Task DAG, Testing & Continuous Builds**: Cycle-checked task graph with camelCase abbreviations (`cJ`, `aR`), `-x`/`--exclude-task`, `-m`/`--dry-run`, subdirectory launch discovery, native `std.Thread` worker pool with failure propagation and `--continue`, JDK toolchain auto-discovery, idle-timeout loopback Kotlin compiler worker (`ELDRAG_KOTLIN_WORKER=0` disables), incremental single-file Java and ABI-guarded incremental Kotlin compilation with safe full-compile fallback, JUnit XML test reports (`TEST-*.xml`), and `--watch` / `--continuous` / `-t` rebuilds (macOS `kqueue` `EVFILT_VNODE` with polling fallback).
+- **IDE Integration (BSP 2.1)**: Built-in Build Server Protocol server (`eldrag bsp`) with Android target metadata (`namespace`, `applicationId`, `compileSdk`, `minSdk`, `targetSdk`), `res/` resource discovery, `workspace/reload` emitting `buildTarget/didChange`, and config generator (`eldrag bsp-init`).
+- **Project Scaffolding & CLI Ergonomics**: `eldrag init --type <java-application|java-library|kotlin-application|android-app>`, `eldrag wrapper` (`eldragw` + `gradle/wrapper/eldrag-wrapper.properties`), and `eldrag dependencyInsight <query>`.
 - **Mtime-Quantum-Safe Incremental Builds & Pure-Zig JAR Writer**: Fast incremental validation (`11.17 ms` on 4-module no-op builds) and deterministic reproducible JAR packing without spawning `jar`.
 
 ## Android
@@ -37,17 +39,17 @@ eldrag lintDebug
 
 Needs a JDK and the Android SDK (plus NDK and CMake for native code). For React Native, point `-p` at the repository root, not `android/`.
 
-- Native pipeline: `aapt2`, manifest merging, Kotlin (Compose, serialization, parcelize), KSP, `kapt`, `annotationProcessor`, Hilt, AIDL, view and data binding, D8/R8, baseline profiles, NDK/CMake, React Native.
+- Native pipeline: `aapt2` (incremental per-file and per-AAR `.flat.zip` cache), `tools:*` manifest merger with merge report, Kotlin (Compose compiler metrics/stability, serialization, parcelize, `freeCompilerArgs`, `explicitApi`, `optIn`), KSP, `kapt`, `annotationProcessor` (including `project(...)` processors), Hilt, AIDL, view binding and data binding (app and library modules), `coreLibraryDesugaringEnabled` + L8, `nonTransitiveRClass`/`nonFinalResIds`, `resValue`, `sourceSets`, `resConfigs`/`generateLocaleConfig`, `vectorDrawables`, D8 (CAS-cached per-JAR/bucketed parallel pre-dexing + merge) / R8, baseline profiles, NDK/CMake (persistent `build/eldrag/cmake` tree) + `ndkBuild` + `prefabPublishing`, parallelized RN bundling and NDK stages, dynamic features, asset packs, fused library AAR, `com.android.test`, `java-test-fixtures`, Navigation Safe Args, Protobuf, Secrets Gradle Plugin, OSS Licenses, standalone Android library `.aar` packaging (`android.publishing`), React Native & Expo autolinking (with CAS-cached `:rn:config` and `:rn:codegen`).
 - Product flavors and custom build types work in app and library modules. As in Gradle, `assembleDebug` builds every flavor's debug variant; unlike Gradle, a bare `build`, `assemble` or `test` means debug only.
-- Signing follows the build type's `signingConfigs`. `--keystore` overrides it. A release fails if its configured key cannot be read; a release with no `signingConfig` is signed with a debug key and says so.
+- Signing follows the build type's `signingConfigs` (including `enableV1..V4Signing` flags). `--keystore` overrides it. A release fails if its configured key cannot be read; a release with no `signingConfig` is signed with a debug key and says so.
 - R8 runs in full mode, as in AGP 8. `android.enableR8.fullMode=false` turns it off.
-- `if`/`else` around dependencies is read when the condition uses Gradle properties, environment variables, `hasProperty`, `toBoolean()`, `==`/`!=`, `!`, `&&` or `||`, as in `if (hermesEnabled.toBoolean())`. A property that is not set counts as absent, and `-P` flags are not read. Any other condition (a function call, a file check) skips its dependencies with a warning.
-- `splits { abi { ... } }` writes one signed APK per ABI (`app-arm64-v8a-release.apk`) plus `app-universal-release.apk` when `universalApk` is set; `--install` puts the one the device runs on it. `packaging` and `packagingOptions` `excludes` (Ant patterns such as `**/libjsc.so` or `/META-INF/{AL2.0,LGPL2.1}`) leave those files out of the APK. A duplicate file keeps its first copy, so `pickFirsts` needs nothing.
+- `if`/`else` around dependencies is read when the condition uses Gradle properties (including `-Pkey=value` CLI properties), environment variables, `hasProperty`, `toBoolean()`, `==`/`!=`, `!`, `&&` or `||`, as in `if (hermesEnabled.toBoolean())`. A property that is not set counts as absent. Any other condition (a function call, a file check) skips its dependencies with a warning.
+- `splits { abi { ... }; density { ... } }` writes one signed APK per split (`app-arm64-v8a-release.apk`, density splits) plus `app-universal-release.apk` when `universalApk` is set; `--install` puts the one the device runs on it. `packaging` and `packagingOptions` support `excludes`, `merges`, `pickFirsts`, `doNotStrip`, and `useLegacyPackaging`.
 - `rootProject.allprojects { repositories { ... } }` in a module script adds those repositories.
 - With the Crashlytics plugin, a build does what the Gradle plugin does. A minified release gets a new mapping ID (all zeros otherwise) and, with `nativeSymbolUploadEnabled`, the native libraries' build IDs. After signing, R8's mapping and the native symbols are uploaded with Google's own `firebase-crashlytics-buildtools`, fetched like R8, using the app ID in `google-services.json`. An upload that cannot be made (no network, no app ID) shows as a failed task with the reason and does not fail the build. As with Gradle, the new ID makes each such release APK differ from the last.
 - A computed `buildConfigField` is left out with a warning; supply it with `--build-config-env String:NAME=ENV_VAR`.
-- Unit tests support `testOptions`, Robolectric and `--tests`. Instrumented tests need an unminified variant. Lint covers the app module and needs the SDK's `cmdline-tools`.
-- Not supported: data binding in library modules and `project(...)` processors (the build stops). Ignored settings are printed as warnings.
+- Unit tests support `testOptions`, Robolectric, JUnit 5 `includeTags`/`excludeTags`, JaCoCo agent, and `--tests`. Instrumented tests need an unminified variant. Lint covers app and library modules, supports `lintConfig`, `checkOnly`/`enable`/`error`/`warning`/`fatal`, custom `lintChecks` rule JARs, and HTML/SARIF/XML reports, and needs the SDK's `cmdline-tools`.
+- Ignored settings are printed as warnings; arbitrary third-party Gradle plugins executing custom JVM bytecode require `--use-gradle-bridge`.
 
 ## Progress output
 
@@ -77,7 +79,7 @@ eldrag publishToMavenLocal
 eldrag publish
 ```
 
-JVM libraries with the `maven-publish` plugin. Android libraries and GPG signing need `--use-gradle-bridge`.
+JVM libraries and standalone Android libraries (`.aar`) with the `maven-publish` plugin, including Gradle Module Metadata (`.module` v1.1), timestamped `-SNAPSHOT` uploads with version-level `maven-metadata.xml`, and optional detached GPG `.asc` signing via `gpg` when `-Psigning.keyId=...` is set.
 
 ## JVM Benchmark Snapshot (4-Module, 53-File Java + Kotlin Workspace)
 
@@ -107,11 +109,24 @@ zig build -Doptimize=ReleaseFast
 python3 conformance/run.py
 ```
 
+## Formal Verification (Optional Blood Sidecar)
+
+Eldrag's runtime binary and `zig build` have **no dependency on Blood**. An optional verification sidecar in [`pkg/verify/`](pkg/verify/) uses Blood `0.0.25` and its pure `verify` package to formally check models of Eldrag's core invariants (DAG scheduler ordering and failure propagation, CAS pinning/LRU eviction/dangling action cleanup, and Maven version comparator ordering and conflict resolution):
+
+```bash
+cd pkg/verify && blood test
+```
+
 ## CLI Quick Reference
 
 ```bash
-# Build all modules and run tests
-eldrag -p examples/multi-module-jvm build --metrics
+# Build all modules and run tests (with -P properties or --watch / -t)
+eldrag -p examples/multi-module-jvm build --metrics -Penv=dev
+eldrag -p examples/multi-module-jvm build --watch
+
+# Generate BSP 2.1 config and run the Build Server Protocol server over stdio
+eldrag -p examples/multi-module-jvm bsp-init
+eldrag -p examples/multi-module-jvm bsp
 
 # Build and run the configured application mainClass
 eldrag -p examples/multi-module-jvm run :app -- eldrag
